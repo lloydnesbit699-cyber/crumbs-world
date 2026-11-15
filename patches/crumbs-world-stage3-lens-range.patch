@@ -1,0 +1,234 @@
+diff --git a/FUNCTION_BOOK_ADDENDUM.md b/FUNCTION_BOOK_ADDENDUM.md
+index caf69dd..ab1351a 100644
+--- a/FUNCTION_BOOK_ADDENDUM.md
++++ b/FUNCTION_BOOK_ADDENDUM.md
+@@ -14,5 +14,6 @@ Rules unchanged: no hold-to-magnify scope, no auto-hide HUD (P / button / View m
+ | FIRST = over-the-shoulder — camera focus rides ahead of the hero along his facing (no deadzone; turns swing, never snap) | `playFirstFocus`, `playCameraStep` (`opts.focus`), `playRegionBegin` | `stage1_camera_client_test.js` |
+ | Close-range pixel snap + scaler pin (GROUND/FIRST band: origin lands on whole backing pixels, quality scale frozen) | `playSnapOrigin`, `playQualityStep` (`pin`), `PLAY_CLOSE_MAX_N` | `stage1_camera_client_test.js` |
+ | Play entry leaves the full-screen lens before the camera snapshot, so exit restores the true Build camera (item 20) | `togglePlay`, `lensLeave`, `snapCameraSel` | `stage1_camera_client_test.js` |
++| Build lens altitude range (Stage 3, §16.1) — lens spans 1–256px: down to a true WORLD fit of a 500-tile map (sub-6px keeps a decimal so the fit stays exact), up to Play's GROUND detailing scale on tall stages; named stops mirror Play's ladder, on Play's digits (2/3/4) | `lensBandPx`, `lensBandName`, `lensGoBand`, `lensClampPx`, `LENS_BAND_LABELS`, `lensBadge` | `lens_range_client_test.js`, `lens_full_client_test.js` |
+ 
+ Assumptions: shrine spacing is clamped to a third of the map diagonal (a full in-game day of walking exceeds any map); the engine `MAP_MAX` is still 500, so the 1100x1100 world needs that cap raised and performance-tested.
+diff --git a/crumbs_hud.py b/crumbs_hud.py
+index 0108ef3..1b33ad8 100644
+--- a/crumbs_hud.py
++++ b/crumbs_hud.py
+@@ -159,7 +159,7 @@ except ImportError:
+     RECOVERY_UNSAFE = "RECOVERY_UNSAFE"
+ 
+ HOST, PORT = "127.0.0.1", int(os.environ.get("PORT", 8778))  # v1.9: $PORT for cloud hosts
+-APP_VERSION = "6.4.2"
++APP_VERSION = "6.4.3"
+ # v5.62: mobile launcher versions. The Android/iOS wrappers check
+ # /api/launcher-version on every launch and self-update when these bump.
+ # Set CRUMBS_LAUNCHER_APK_URL to the public URL of crumbs-world-launcher.apk
+diff --git a/docs/CHANGELOG.md b/docs/CHANGELOG.md
+index c16a759..8096360 100644
+--- a/docs/CHANGELOG.md
++++ b/docs/CHANGELOG.md
+@@ -3,6 +3,10 @@
+ All notable changes, newest first. Phone-verified means Lloyd ran it on
+ his iPhone; anything else is verified on desktop/server only.
+ 
++## v6.4.3 — 2026-10-23
++
++**Stage 3: the Build lens gets the altitude range.** Dev mode's full-screen lens zoomed 6–160px per tile, which made Play's WORLD fit unreachable (a 500-tile map fits at ~1.8px) and GROUND's detailing scale unreachable on tall stages. The range is now 1–256px, and the lens speaks Play's ladder: keys **2/3/4** jump to 🧍 Ground (Play's exact detailing scale), 🗺 Survey, and 🌍 World (a true whole-map fit), computed the way Play computes its own mode targets; the lens badge names the current band ("LENS 28px · 100% · SURVEY"). The existing +/− cluster and arrow-key panning span the new range unchanged; no pointer-driven camera was added (§17 stands — wheel/drag behavior in the lens is pre-existing and Stage 5's remit). Verified: lens_range_client_test 31/31 (mutation-checked), full JS suite 956 checks green.
++
+ ## v6.4.2 — 2026-10-23
+ 
+ **Stage 2: shrine markers live in WORLD view only.** The shrine badges no longer render at GROUND, FIRST, or SURVEY — at close range the tile-scaled badge loomed as a giant floating bubble over the playfield. In WORLD they draw at a fixed 20px, the size they already bottomed out at on a full-size map. The Build (dev) World lens keeps its badges — the owner's workbench view of the whole map, no-build buffers included. Discovery visibility (found full, dimmed, unfound hidden), the compass/waypoint ring, and teleport are unchanged. Verified: stage2_shrines_client_test (mutation-checked), full JS suite green.
+diff --git a/editor.html b/editor.html
+index f8c4636..551417e 100644
+--- a/editor.html
++++ b/editor.html
+@@ -5635,10 +5635,21 @@ function drawWaypointRing() {
+ }
+ function playRegionOn() { return playMode && !buildBreak && !!hero && W > 0 && H > 0; }
+ // Full-screen world lens: the region renderer in Build mode with its own zoom/camera.
+-const LENS_PX_MIN = 6, LENS_PX_MAX = 160, LENS_PX_DEFAULT = 28;
++// Stage 3 (§16.1, item 12): the range now spans Play's whole ladder — down to
++// 1px so a 500-tile map can truly fit (WORLD, "high for layout"), up to 256px
++// so Play's GROUND detailing scale (stageH / PLAY_GROUND_N) stays reachable on
++// tall stages ("ground level for detailing"). Below 6px the clamp keeps one
++// decimal instead of rounding to a whole pixel, so a WORLD fit lands exact
++// rather than rounding past the map's edge; the region renderer's overview
++// bitmap (capped at 1024px across) already handles views that wide.
++const LENS_PX_MIN = 1, LENS_PX_MAX = 256, LENS_PX_DEFAULT = 28;
+ let lensFull = false, lensPx = LENS_PX_DEFAULT, lensCam = { x: 0, y: 0 }, lensSavedPx = 0;
+ try { const sp = +localStorage.getItem("crumbs_lens_px"); if (sp >= LENS_PX_MIN && sp <= LENS_PX_MAX) lensPx = sp; } catch (e) {}
+-function lensClampPx(p) { return Math.max(LENS_PX_MIN, Math.min(LENS_PX_MAX, Math.round(Number(p) || LENS_PX_DEFAULT))); }
++function lensClampPx(p) {
++  const n = Number(p) || LENS_PX_DEFAULT;
++  const r = n >= 6 ? Math.round(n) : Math.round(n * 10) / 10;
++  return Math.max(LENS_PX_MIN, Math.min(LENS_PX_MAX, r));
++}
+ function lensRegionOn() { return lensFull && !playMode && W > 0 && H > 0 && tiles.length >= H; }
+ // Zoom to newPx keeping the world point under screen (sx, sy) fixed.
+ function lensZoomAt(cam, px, newPx, sx, sy, sw, sh) {
+@@ -5654,7 +5665,10 @@ function lensBadge() {
+   if (b) b.classList.toggle("on", lensFull);
+   if (!el) return;
+   el.hidden = !lensFull;
+-  if (lensFull) el.textContent = "LENS " + lensPx + "px · " + Math.round(lensPx / LENS_PX_DEFAULT * 100) + "%";
++  if (lensFull) {
++    const band = lensBandName(lensPx, stage.clientWidth, stage.clientHeight, W, H);
++    el.textContent = "LENS " + lensPx + "px · " + Math.round(lensPx / LENS_PX_DEFAULT * 100) + "%" + (band ? " · " + band : "");
++  }
+ }
+ function lensSetPx(np, sx, sy) {
+   const sw = stage.clientWidth, sh = stage.clientHeight;
+@@ -5665,6 +5679,34 @@ function lensSetPx(np, sx, sy) {
+   render(); lensBadge();
+ }
+ function lensZoomBy(f, sx, sy) { lensSetPx(lensPx * f, sx, sy); }
++// Stage 3 (§16.1): Play's altitude ladder as named lens stops, computed the
++// way Play computes its own mode targets — GROUND shows PLAY_GROUND_N tiles
++// down the stage (Play's detailing scale), SURVEY shows playSurveyN tiles,
++// WORLD is a true fit of the whole map. Same words as the Play ladder, so
++// dev mode and Play speak one language; keys 2/3/4 match Play's digits.
++const LENS_BAND_LABELS = { ground: "🧍 Ground", survey: "🗺 Survey", world: "🌍 World" };
++function lensBandPx(band, sw, sh, w, h) {
++  if (!sw || !sh || !w || !h) return LENS_PX_DEFAULT;
++  if (band === "ground") return lensClampPx(sh / PLAY_GROUND_N);
++  if (band === "survey") return lensClampPx(sh / playSurveyN(w));
++  return lensClampPx(Math.min(sw / w, sh / h));   // world: fit the whole map
++}
++// Which ladder band a lens zoom sits in — playModeName's tolerances, read in
++// lens terms (tiles down the stage ≈ Play's N with a 1-tile hero).
++function lensBandName(px, sw, sh, w, h) {
++  if (!px || !sw || !sh || !w || !h) return "";
++  const t = playModeTargets(w, h, 1, sw / Math.max(1, sh));
++  const n = sh / px;
++  if (n >= t.world * 0.92) return "WORLD";
++  if (n <= t.ground * 1.7) return "GROUND";
++  if (n <= t.survey * 1.45) return "SURVEY";
++  return "";
++}
++function lensGoBand(band) {
++  if (!lensRegionOn()) return;
++  lensSetPx(lensBandPx(band, stage.clientWidth, stage.clientHeight, W, H));
++  toast("lens — " + (LENS_BAND_LABELS[band] || band));
++}
+ function lensPanBy(dxPx, dyPx) {
+   lensCam = lensClampCam({ x: lensCam.x - dxPx / lensPx, y: lensCam.y - dyPx / lensPx }, W, H);
+   render();
+@@ -5688,7 +5730,7 @@ function lensToggle(on) {
+       lensCam = { x: selectedInstance.x + 0.5, y: selectedInstance.y + 0.5 };
+     lensFull = true;
+     const pl = document.getElementById("world-lens"); if (pl) pl.hidden = true;
+-    toast("full-screen lens — wheel/pinch/+− zoom, drag to pan, L to exit");
++    toast("full-screen lens — wheel/pinch/+− zoom, 2/3/4 = Ground/Survey/World, drag to pan, L to exit");
+   } else {
+     lensLeave();
+   }
+@@ -10403,9 +10445,9 @@ function onKbMove(e) {
+     case "d": case "D": if (activePlay) kbCharStep(1, 0); else handled = false; break;
+     case " ": if (activePlay) { e.preventDefault(); playInteract(); } else handled = false; break;
+     case "1": if (activePlay) playGoMode("first"); else handled = false; break;
+-    case "2": if (activePlay) playGoMode("ground"); else handled = false; break;
+-    case "3": if (activePlay) playGoMode("survey"); else handled = false; break;
+-    case "4": if (activePlay) playGoMode("world"); else handled = false; break;
++    case "2": if (activePlay) playGoMode("ground"); else if (lensRegionOn()) lensGoBand("ground"); else handled = false; break;
++    case "3": if (activePlay) playGoMode("survey"); else if (lensRegionOn()) lensGoBand("survey"); else handled = false; break;
++    case "4": if (activePlay) playGoMode("world"); else if (lensRegionOn()) lensGoBand("world"); else handled = false; break;
+     case "p": case "P": if (activePlay) { uiClean = !uiClean; applyUiClean(); toast(uiClean ? "photo mode — P to bring the HUD back" : "HUD back"); } else handled = false; break;
+     case "f": case "F": if (activePlay && window.flightToggle) window.flightToggle(); else handled = false; break;
+     case "q": case "Q": if (activePlay) playCycleQuality(); else handled = false; break;
+diff --git a/tests/lens_range_client_test.js b/tests/lens_range_client_test.js
+new file mode 100644
+index 0000000..65407f0
+--- /dev/null
++++ b/tests/lens_range_client_test.js
+@@ -0,0 +1,92 @@
++#!/usr/bin/env node
++// lens_range_client_test.js — Stage 3 (§16.1, item 12): the Build lens gets
++// Play's altitude range — ground level for detailing, high for layout — as an
++// extended continuous range plus named stops on Play's ladder words.
++const fs = require("fs");
++const path = require("path");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
++function extract(name) {
++  const start = html.indexOf("function " + name + "(");
++  if (start < 0) throw new Error("not found: " + name);
++  let i = html.indexOf("{", start), depth = 0;
++  for (let j = i; j < html.length; j++) {
++    if (html[j] === "{") depth++;
++    else if (html[j] === "}") { depth--; if (!depth) return html.slice(start, j + 1); }
++  }
++  throw new Error("unbalanced braces in " + name);
++}
++let PASS = 0, FAIL = 0;
++function check(name, cond) {
++  if (cond) { PASS++; console.log("  ok: " + name); }
++  else { FAIL++; console.log("  FAIL: " + name); }
++}
++// The REAL range constants, parsed from the source (not re-declared here, so
++// this suite fails if the shipped range ever shrinks back).
++const cm = html.match(/const LENS_PX_MIN = ([\d.]+), LENS_PX_MAX = ([\d.]+), LENS_PX_DEFAULT = ([\d.]+);/);
++check("lens range constants present in source", !!cm);
++const PX_MIN = +cm[1], PX_MAX = +cm[2], PX_DEF = +cm[3];
++const consts = "const LENS_PX_MIN = " + PX_MIN + ", LENS_PX_MAX = " + PX_MAX + ", LENS_PX_DEFAULT = " + PX_DEF + ";\n" +
++  "const PLAY_GROUND_N = 6, PLAY_FLOOR_N = 4;\n";
++const L = new Function(consts +
++  ["playSurveyN", "playWorldN", "playModeTargets", "lensClampPx", "lensZoomAt", "lensBandPx", "lensBandName"]
++    .map(extract).join("\n") +
++  "\nreturn {playSurveyN,playWorldN,playModeTargets,lensClampPx,lensZoomAt,lensBandPx,lensBandName};")();
++
++// Reference stage/map used throughout: desktop editor 1600x900, the game's
++// real map size (the world generates at up to MAP_MAX = 500 tiles square).
++const SW = 1600, SH = 900, MW = 500, MH = 500;
++
++console.log("== the range itself ==");
++check("range reaches layout height (min is 1px)", PX_MIN === 1);
++check("range reaches detailing scale (max is 256px)", PX_MAX === 256);
++check("default unchanged at 28px", PX_DEF === 28);
++check("clamp enforces both ends", L.lensClampPx(0.2) === 1 && L.lensClampPx(9999) === 256);
++check("bad px still falls back to default", L.lensClampPx(NaN) === 28);
++
++console.log("== low end: WORLD / layout ==");
++const fitPx = L.lensBandPx("world", SW, SH, MW, MH);
++check("world stop is the true fit (900/500 = 1.8px)", fitPx === 1.8);
++check("world fit actually fits the whole map", SW / fitPx >= MW && SH / fitPx >= MH);
++check("at min px the full 500-tile map fits the stage", SH / PX_MIN >= MH && SW / PX_MIN >= MW);
++check("sub-6 fit is not rounded past the map edge", L.lensClampPx(1.8) === 1.8);
++
++console.log("== high end: GROUND / detailing ==");
++const gPx = L.lensBandPx("ground", SW, SH, MW, MH);
++check("ground stop = Play GROUND scale (stageH/6)", gPx === SH / 6 && gPx === 150);
++check("at ground stop the stage shows 6 tiles down, like Play", SH / gPx === 6);
++check("ground scale reachable on a tall stage too (1440/6 = 240 <= max)", L.lensBandPx("ground", 2560, 1440, MW, MH) === 240);
++check("at max px the view is at/past GROUND detailing (<=6 tiles down)", SH / PX_MAX <= 6);
++
++console.log("== mid-range behaves as before ==");
++check("whole-pixel rounding unchanged at normal zooms", L.lensClampPx(40.4) === 40 && L.lensClampPx(28) === 28);
++const cam = { x: 250, y: 250 };
++const z = L.lensZoomAt(cam, 28, 56, 800, 450, SW, SH);
++check("zoom about center keeps camera at default zoom", Math.abs(z.cam.x - 250) < 1e-9 && Math.abs(z.cam.y - 250) < 1e-9 && z.px === 56);
++const zf = L.lensZoomAt(cam, 28, fitPx, 800, 450, SW, SH);
++check("zoom-to-fit about center keeps camera and lands exact", Math.abs(zf.cam.x - 250) < 1e-9 && zf.px === 1.8);
++const sPx = L.lensBandPx("survey", SW, SH, MW, MH);
++check("survey stop = Play SURVEY scale (stageH/64 for a wide map)", sPx === Math.round(SH / 64) && SH / sPx > 60 && SH / sPx < 68);
++check("band px fall back to default without a stage/map", L.lensBandPx("world", 0, 0, 0, 0) === 28);
++
++console.log("== ladder labels (playModeName's tolerances, lens terms) ==");
++check("fit zoom reads WORLD", L.lensBandName(fitPx, SW, SH, MW, MH) === "WORLD");
++check("ground stop reads GROUND", L.lensBandName(gPx, SW, SH, MW, MH) === "GROUND");
++check("survey stop reads SURVEY", L.lensBandName(sPx, SW, SH, MW, MH) === "SURVEY");
++check("the old default 28px reads SURVEY on a desktop stage", L.lensBandName(28, SW, SH, MW, MH) === "SURVEY");
++check("between bands reads as plain altitude (no label)", L.lensBandName(8, SW, SH, MW, MH) === "");
++check("band name needs a real zoom/stage", L.lensBandName(0, SW, SH, MW, MH) === "" && L.lensBandName(28, 0, 0, MW, MH) === "");
++
++console.log("== wiring ==");
++check("keys 2/3/4 jump the lens bands (Play's digits, Play's words)",
++  /case "2": if \(activePlay\) playGoMode\("ground"\); else if \(lensRegionOn\(\)\) lensGoBand\("ground"\)/.test(html) &&
++  /case "3": if \(activePlay\) playGoMode\("survey"\); else if \(lensRegionOn\(\)\) lensGoBand\("survey"\)/.test(html) &&
++  /case "4": if \(activePlay\) playGoMode\("world"\); else if \(lensRegionOn\(\)\) lensGoBand\("world"\)/.test(html));
++check("key 1 stays Play-only (FIRST has no lens analogue)", !/lensGoBand\("first"\)/.test(html));
++check("lensGoBand goes through lensSetPx + band px", /function lensGoBand\(band\) \{\s*if \(!lensRegionOn\(\)\) return;\s*lensSetPx\(lensBandPx\(/.test(html));
++check("badge names the band", /lensBandName\(lensPx, stage\.clientWidth, stage\.clientHeight, W, H\)/.test(html));
++check("Fit still resets lens zoom to default (guarded behavior, lens_full suite)",
++  /zoom-fit"\)\.onclick = \(\) => \{ if \(lensRegionOn\(\)\) \{ lensSetPx\(LENS_PX_DEFAULT\)/.test(html));
++check("zoom +/- still routes to the lens", /if \(lensRegionOn\(\)\) \{ lensZoomBy\(/.test(html));
++
++console.log(PASS + " passed, " + FAIL + " failed");
++process.exit(FAIL ? 1 : 0);

@@ -1,0 +1,79 @@
+__pycache__/
+*.pyc
+hud_map.json
+hud_map.neighbors.json
+hud_map.portals.json
+.DS_Store
+.map_thumb_cache/
+custom_tiles.json
+hud_patrols.json
+melody_player.json
+custom_tiles/
+*.rules.json
+# shipped content: tutorial + starter maps (their rules are the product,
+# not user data; hud_map.rules.json and other user maps stay ignored)
+!starter-dungeon.rules.json
+!starter-village.rules.json
+!starter-maze.rules.json
+!tutorial-dungeon.rules.json
+*.backup
+*.traits.json
+*.names.json
+*.birth.json
+*.slots.json
+*.missions.json
+*.items.json
+*.npcs.json
+*.gear.json
+_trash/
+
+entitlements.json
+*.pre-restore-*
+*.update-backup
+
+# v5.21.x recovery: runtime checkpoint state never enters the repo
+.crumbs_recovery/
+*.phase2-backup
+
+# v5.27: accounts + vaults — never in the repo
+users.json
+users.json.*.bak
+vaults/
+bug-reports/
+# v5.28: local-mode Melody state (melody/ dir) — per-device, never in the repo
+melody/
+.crumbs_secret
+
+# v5.29: private runtime data never enters the repo (were tracked by
+# Replit's publish commits; untracked per owner approval 2026-09-26)
+.crumbs_secret
+users.json
+vaults/
+# v5.29.3: ops.sh backup snapshots — local safety net, never in the repo
+backups/
+semantic_defaults.json
+# BEGIN CRUMBS MAINTENANCE SAFETY RULES
+.crumbs_hud.pid
+logs/
+*.log
+.venv/
+.pytest_cache/
+.crumbs_last_deployed
+.crumbs_deploy.lock
+# END CRUMBS MAINTENANCE SAFETY RULES
+# Locally generated release bundles and signing material stay out of Git.
+/release-artifacts/
+/crumbs-world-launchers-kit.zip
+/crumbs-world-player-kit.zip
+/crumbs-world.zip
+/crumbs-world-launchers-kit/crumbs-world-launchers/android/crumbs-release.keystore
+/crumbs-world-launchers-kit/crumbs-world-launchers/android/build/*.apk
+/crumbs-world-launchers-kit/crumbs-world-launchers/ios/*.mobileconfig
+/desktop.ini
+# BEGIN CRUMBS MAINTENANCE SAFETY RULES
+.crumbs_deploy_failed
+backup-keep/
+cleanup-root.py
+finish-rename.py
+kill-crumbs.ps1
+# END CRUMBS MAINTENANCE SAFETY RULES

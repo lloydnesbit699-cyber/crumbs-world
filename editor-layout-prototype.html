@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Editor layout PROTOTYPE — not the real editor</title>
+<style>
+  :root{
+    --bg:#101218; --panel:#181b24; --panel2:#1f2330; --line:#2c3145;
+    --txt:#e8eaf2; --dim:#9aa0b5; --red:#ff4d5e; --blue:#4da3ff; --amber:#ffb84d;
+  }
+  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent;}
+  html,body{height:100%; margin:0;}
+  body{background:var(--bg); color:var(--txt); font-family:system-ui,-apple-system,sans-serif;
+       display:flex; flex-direction:column; overflow:hidden; user-select:none;}
+  #proto-note{background:#3a2b00; color:#ffd98a; font-size:12px; padding:6px 12px; text-align:center;}
+  #app{flex:1; display:flex; min-height:0;}
+  /* ---------- trays ---------- */
+  .tray{background:var(--panel); border-right:1px solid var(--line); width:118px;
+        display:flex; flex-direction:column; padding:8px 6px; gap:8px; overflow-y:auto;}
+  #tray-right{border-right:none; border-left:1px solid var(--line);}
+  .tray h3{margin:2px 4px 4px; font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--dim);}
+  .thumbgrid{display:grid; grid-template-columns:1fr 1fr; gap:8px;}
+  .cat, .tool{background:var(--panel2); border:2px solid var(--line); border-radius:10px;
+        padding:6px 2px 5px; text-align:center; cursor:pointer; min-height:64px;
+        display:flex; flex-direction:column; align-items:center; justify-content:center; gap:3px;}
+  .cat.on, .tool.on{border-color:var(--blue); box-shadow:0 0 0 1px var(--blue);}
+  .cat canvas, .tool .ico{width:40px; height:40px; border-radius:6px; background:#0c0e14;}
+  .tool .ico{font-size:24px; display:flex; align-items:center; justify-content:center;}
+  .cat .lbl, .tool .lbl{font-size:11px; color:var(--txt); line-height:1.15;}
+  .cat:active, .tool:active{transform:scale(.96);}
+  /* ---------- center ---------- */
+  #center{flex:1; display:flex; flex-direction:column; min-width:0;}
+  #menubar{background:var(--panel); border-bottom:1px solid var(--line); padding:8px 12px;
+           display:flex; gap:14px; align-items:center; font-size:14px;}
+  #menubar .spacer{flex:1;}
+  #menubar button{background:var(--panel2); color:var(--txt); border:1px solid var(--line);
+           border-radius:8px; padding:8px 14px; font-size:14px; cursor:pointer;}
+  #canvas-wrap{flex:1; position:relative; min-height:0;
+    background:
+      linear-gradient(45deg,#161a26 25%,transparent 25%,transparent 75%,#161a26 75%),
+      linear-gradient(45deg,#161a26 25%,transparent 25%,transparent 75%,#161a26 75%),
+      #1a1e2c;
+    background-size:32px 32px; background-position:0 0,16px 16px;}
+  #canvas-hint{position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
+    color:var(--dim); font-size:15px; pointer-events:none; text-align:center; padding:20px;}
+  #palette-dock{background:var(--panel); border-top:1px solid var(--line); padding:8px; min-height:132px;}
+  /* ---------- palette: docked strip vs floating window ---------- */
+  #palette{width:340px; max-width:92vw; background:rgba(24,27,36,.97);
+    border:1px solid var(--line); border-radius:12px; display:flex; flex-direction:column;}
+  #palette.floating{position:fixed; z-index:50; max-height:70vh;
+    box-shadow:0 12px 40px rgba(0,0,0,.6);}
+  #palette.docked{width:100%; max-width:none; border:none; border-radius:0; background:transparent;}
+  #palette.docked #palette-body{resize:none; min-height:0; max-height:190px;}
+  #palette.docked .pgrid{display:flex; overflow-x:auto; padding-bottom:4px;}
+  #palette.docked .ptile{flex:0 0 78px;}
+  #palette[hidden]{display:none;}
+  #palette-head{display:flex; align-items:center; gap:8px; padding:8px 10px;
+    border-bottom:1px solid var(--line); cursor:grab; touch-action:none;}
+  #palette-head:active{cursor:grabbing;}
+  #ph-drag{color:var(--dim); font-size:16px; letter-spacing:2px;}
+  #ph-title{flex:1; font-size:14px; font-weight:600;}
+  #ph-hide,#ph-dock{background:none; border:1px solid var(--line); color:var(--txt); border-radius:8px;
+    width:32px; height:32px; font-size:16px; cursor:pointer;}
+  #palette-body{overflow:auto; resize:both; min-width:220px; min-height:120px; max-height:56vh; padding:10px;}
+  #palette-body .pgrid{display:grid; grid-template-columns:repeat(auto-fill,minmax(64px,1fr)); gap:8px;}
+  .ptile{background:var(--panel2); border:2px solid var(--line); border-radius:8px; padding:4px;
+    cursor:pointer; text-align:center;}
+  .ptile.on{border-color:var(--red);}
+  .ptile canvas{width:100%; aspect-ratio:1; border-radius:4px; display:block; background:#0c0e14;}
+  .ptile .pl{font-size:10.5px; color:var(--dim); margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
+  .popt{display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px;}
+  .popt button{background:var(--panel2); color:var(--txt); border:2px solid var(--line);
+    border-radius:8px; padding:10px 14px; font-size:14px; cursor:pointer;}
+  .popt button.on{border-color:var(--blue);}
+  .phint{font-size:13px; color:var(--dim); padding:6px 2px;}
+  #palette-fab{position:absolute; right:12px; bottom:12px; z-index:40; background:var(--blue); color:#06121f;
+    border:none; border-radius:999px; padding:12px 18px; font-size:14px; font-weight:700; cursor:pointer;
+    box-shadow:0 6px 20px rgba(77,163,255,.4);}
+  #palette-fab[hidden]{display:none;}
+</style>
+</head>
+<body>
+<div id="proto-note">LAYOUT PROTOTYPE — tap around. Nothing here edits the real game; it's the new placement &amp; function only.</div>
+<div id="app">
+  <aside class="tray" id="tray-left"><h3>Tiles</h3><div class="thumbgrid" id="cats"></div></aside>
+  <main id="center">
+    <div id="menubar"><button>☰ Menu</button><span>🗺️ <b>my-map</b></span><span class="spacer"></span><button>▶ Test</button><button>⤴ Share</button></div>
+    <div id="canvas-wrap">
+      <div id="canvas-hint">map canvas lives here<br><span style="font-size:12px">tap a category or tool → the strip below fills — drag ⠿ to float it</span></div>
+      <button id="palette-fab" hidden>🎨 Palette</button>
+    </div>
+    <div id="palette-dock"></div>
+    <div id="status"><span>tool: <b id="st-tool">—</b></span><span>category: <b id="st-cat">—</b></span><span>tile: <b id="st-tile">—</b></span><span style="margin-left:auto">state lives here, not in the palette ↑</span></div>
+  </main>
+  <aside class="tray" id="tray-right"><h3>Tools</h3><div class="thumbgrid" id="tools"></div></aside>
+</div>
+<div id="palette">
+  <div id="palette-head"><span id="ph-drag">⠿⠿</span><span id="ph-title">Palette</span><button id="ph-dock" title="dock / float">⤢</button><button id="ph-hide" title="hide (Esc)">×</button></div>
+  <div id="palette-body"></div>
+</div>
+<script>
+"use strict";
+/* The "source of truth" — the palette only reads/writes this, it owns nothing. */
+const state = { tool:null, toolOpt:{}, category:null, tile:null };
+
+const CATS = [
+  {id:"walls",      label:"Walls",      n:14},
+  {id:"floors",     label:"Floors",     n:14},
+  {id:"objects",    label:"Objects",    n:12},
+  {id:"characters", label:"Characters", n:10},
+  {id:"creatures",  label:"Creatures",  n:10},
+  {id:"colors",     label:"Colors",     n:12},
+  {id:"collision",  label:"Collision",  n:3},
+];
+const TOOLS = [
+  {id:"select", ico:"⌖", label:"Select",  opts:null, hint:"Tap anything placed on the map to inspect it."},
+  {id:"paint",  ico:"🖌", label:"Paint",   opts:{kind:"sizes", title:"Brush size"}},
+  {id:"eraser", ico:"🧽", label:"Eraser",  opts:{kind:"sizes", title:"Eraser size"}},
+  {id:"fill",   ico:"🪣", label:"Fill",    opts:null, hint:"Tap a region to flood-fill it with the selected tile."},
+  {id:"height", ico:"⛰", label:"Height",  opts:{kind:"seg", title:"Mode", choices:["Raise","Lower","Flatten"]}},
+  {id:"portal", ico:"🌀", label:"Portal",  opts:null, hint:"Tap a door/cave tile, then tap its destination."},
+  {id:"patrol", ico:"🚶", label:"Patrol",  opts:null, hint:"Tap tiles to lay a route, Done ✓ when finished."},
+  {id:"stamp",  ico:"📮", label:"Stamp",   opts:{kind:"seg", title:"Shape", choices:["1×1","3×3","5×5","Scatter"]}},
+  {id:"pan",    ico:"✋", label:"Pan",     opts:null, hint:"Drag the map to move around."},
+];
+
+/* deterministic pseudo-random per tile so thumbs are stable */
+function rng(seed){ let s = seed*2654435761 % 4294967296; return ()=>{ s^=s<<13; s^=s>>>17; s^=s<<5; s>>>=0; return s/4294967296; }; }
+
+function drawThumb(cv, cat, i){
+  const x = cv.getContext("2d"), W = cv.width, H = cv.height, r = rng(i*7 + cat.length*131);
+  const pal = {
+    walls:[["#6b6f7a","#4a4e59"],["#8a6f4d","#5f4c33"],["#7a8a99","#525f6b"]],
+    floors:[["#5da85f","#3e7a41"],["#c9b37e","#a08c58"],["#7ab8c9","#55879a"]],
+    objects:[["#8a5a2b","#5e3c1c"],["#9a9aa5","#6a6a75"],["#b56a4d","#7e4429"]],
+    characters:[["#e0a070","#b57a4a"],["#70c0e0","#4a8ab5"],["#c070d0","#8a4aa0"]],
+    creatures:[["#7ad06a","#4a9a41"],["#d06a7a","#9a414c"],["#b0d06a","#7a9a41"]],
+    colors:[["#ff4d5e","#ff4d5e"],["#4da3ff","#4da3ff"],["#ffd84d","#ffd84d"],["#6aff8a","#6aff8a"]],
+    collision:[["#c0392b","#c0392b"],["#b97a1a","#b97a1a"],["#222831","#222831"]],
+  }[cat] || [["#888","#555"]];
+  const [c1,c2] = pal[i % pal.length];
+  x.fillStyle = "#0c0e14"; x.fillRect(0,0,W,H);
+  if(cat==="walls"){ const bh=H/4;
+    for(let row=0;row<4;row++){ const off=(row%2)*W/4;
+      for(let cx=-1;cx<3;cx++){ x.fillStyle=(row+cx)%2?c1:c2;
+        x.fillRect(cx*W/2+off+1,row*bh+1,W/2-2,bh-2); } }
+  } else if(cat==="floors"){ const n=4,s=W/n;
+    for(let a=0;a<n;a++)for(let b=0;b<n;b++){ x.fillStyle=(a+b)%2?c1:c2; x.fillRect(a*s,b*s,s,s); }
+  } else if(cat==="collision"){ x.fillStyle=c1; x.fillRect(0,0,W,H);
+    x.fillStyle="#fff"; x.font=`bold ${H/3}px sans-serif`; x.textAlign="center"; x.textBaseline="middle";
+    x.fillText(["✖","🔒","○"][i%3], W/2, H/2);
+  } else if(cat==="colors"){ x.fillStyle=c1; x.fillRect(0,0,W,H); }
+  else { // objects / characters / creatures: a centered blob-figure
+    x.fillStyle=c2; const bw=W*(0.5+r()*0.2);
+    x.beginPath(); x.ellipse(W/2,H*0.62,bw/2,H*0.3,0,0,7); x.fill();
+    x.fillStyle=c1; x.beginPath(); x.arc(W/2,H*0.28,W*0.16,0,7); x.fill();
+    if(cat!=="objects"){ x.fillStyle="#0c0e14";
+      x.fillRect(W*0.42,H*0.24,W*0.06,W*0.06); x.fillRect(W*0.54,H*0.24,W*0.06,W*0.06); }
+  }
+  x.strokeStyle="rgba(255,255,255,.15)"; x.strokeRect(0.5,0.5,W-1,H-1);
+}
+function thumbURL(cat,i){
+  const cv=document.createElement("canvas"); cv.width=cv.height=80; drawThumb(cv,cat,i);
+  return cv.toDataURL();
+}
+const tileName = (cat,i)=>({walls:["Brick","Stone","Wood","Dark brick","Mossy","Sandstone","Iron","Plank","Cobble","Marble","Rust","Tile","Fence","Gate"][i%14],
+  floors:["Grass","Dirt","Sand","Stone","Wood","Water","Lava","Ice","Mud","Path","Carpet","Tile","Snow","Ash"][i%14],
+  objects:["Crate","Barrel","Chest","Table","Chair","Lamp","Rock","Bush","Sign","Bed","Anvil","Well"][i%12],
+  characters:["Hero","Villager","Guard","Merchant","Kid","Elder","Scout","Baker","Fisher","Miner"][i%10],
+  creatures:["Slime","Bat","Rat","Spider","Wisp","Crab","Frog","Imp","Moth","Golem"][i%10],
+  colors:["Red","Blue","Yellow","Green","Purple","Orange","Pink","Teal","White","Black","Gray","Brown"][i%12],
+  collision:["Solid","Locked","Clear"][i%3]})[cat];
+
+/* ---------- build trays ---------- */
+const catsEl=document.getElementById("cats"), toolsEl=document.getElementById("tools");
+CATS.forEach(c=>{ const d=document.createElement("div"); d.className="cat"; d.dataset.id=c.id;
+  d.innerHTML=`<canvas width="80" height="80"></canvas><div class="lbl">${c.label}</div>`;
+  drawThumb(d.querySelector("canvas"), c.id, 2); d.onclick=()=>selectCategory(c.id); catsEl.appendChild(d); });
+TOOLS.forEach(t=>{ const d=document.createElement("div"); d.className="tool"; d.dataset.id=t.id;
+  d.innerHTML=`<div class="ico">${t.ico}</div><div class="lbl">${t.label}</div>`;
+  d.onclick=()=>selectTool(t.id); toolsEl.appendChild(d); });
+
+/* ---------- palette ---------- */
+const pal=document.getElementById("palette"), palBody=document.getElementById("palette-body"),
+      palTitle=document.getElementById("ph-title"), fab=document.getElementById("palette-fab"),
+      dockEl=document.getElementById("palette-dock"), dockBtn=document.getElementById("ph-dock");
+function dockPalette(){ pal.classList.remove("floating"); pal.classList.add("docked");
+  dockEl.appendChild(pal); pal.style.left=""; pal.style.top="";
+  dockBtn.textContent="⤢"; dockBtn.title="float the palette"; }
+function floatPalette(x,y){ document.body.appendChild(pal);
+  pal.classList.remove("docked"); pal.classList.add("floating");
+  if(x!==undefined){ pal.style.left=x+"px"; pal.style.top=Math.max(0,y)+"px"; }
+  dockBtn.textContent="⇲"; dockBtn.title="dock the palette"; }
+function openPalette(){ pal.hidden=false; fab.hidden=true; }
+function hidePalette(){ pal.hidden=true; fab.hidden=false; }
+document.getElementById("ph-hide").onclick=hidePalette;
+dockBtn.onclick=()=>{ pal.classList.contains("docked") ? floatPalette(window.innerWidth/2-170,120) : dockPalette(); };
+fab.onclick=openPalette;
+document.addEventListener("keydown",e=>{ if(e.key==="Escape") hidePalette(); });
+/* drag the header: undocks a docked palette, moves a floating one */
+(()=>{ const head=document.getElementById("palette-head"); let sx,sy,sl,st;
+  head.addEventListener("pointerdown",e=>{ if(e.target.closest("button"))return;
+    if(pal.classList.contains("docked")){ const r=pal.getBoundingClientRect(); floatPalette(r.left,r.top); }
+    sx=e.clientX; sy=e.clientY; const r2=pal.getBoundingClientRect(); sl=r2.left; st=r2.top;
+    head.setPointerCapture(e.pointerId);
+    const mv=ev=>{ pal.style.left=(sl+ev.clientX-sx)+"px"; pal.style.top=Math.max(0,st+ev.clientY-sy)+"px"; };
+    const up=()=>{ head.removeEventListener("pointermove",mv); head.removeEventListener("pointerup",up); };
+    head.addEventListener("pointermove",mv); head.addEventListener("pointerup",up); });
+})();
+
+function markOn(sel,el,id){ el.querySelectorAll(sel).forEach(n=>n.classList.toggle("on",n.dataset.id===id)); }
+
+function selectCategory(id){
+  state.category=id; state.tool=null;
+  markOn(".cat",catsEl,id); markOn(".tool",toolsEl,null);
+  renderPalette(); openPalette(); renderStatus();
+}
+function selectTool(id){
+  state.tool=id; state.category=null;
+  markOn(".tool",toolsEl,id); markOn(".cat",catsEl,null);
+  renderPalette(); openPalette(); renderStatus();
+}
+function selectTile(cat,i){
+  state.tile={cat,i,name:tileName(cat,i)};
+  palBody.querySelectorAll(".ptile").forEach(n=>n.classList.toggle("on",+n.dataset.i===i));
+  renderStatus();
+}
+function renderPalette(){
+  palBody.innerHTML="";
+  if(!state.category && !state.tool){
+    palTitle.textContent="Palette";
+    palBody.innerHTML='<div class="phint">Tap a tile category (left) or a tool (right) — this strip becomes its palette. Drag ⠿ to float it, × to hide it.</div>';
+    return;
+  }
+  if(state.category){
+    const c=CATS.find(k=>k.id===state.category);
+    palTitle.textContent=c.label+" — tap a tile";
+    const g=document.createElement("div"); g.className="pgrid";
+    for(let i=0;i<c.n;i++){ const d=document.createElement("div"); d.className="ptile"; d.dataset.i=i;
+      if(state.tile&&state.tile.cat===c.id&&state.tile.i===i)d.classList.add("on");
+      d.innerHTML=`<img alt=""><div class="pl">${tileName(c.id,i)}</div>`;
+      d.querySelector("img").src=thumbURL(c.id,i);
+      d.onclick=()=>selectTile(c.id,i); g.appendChild(d); }
+    palBody.appendChild(g);
+    const h=document.createElement("div"); h.className="phint"; h.textContent=c.n+" tiles — scroll for more"; palBody.appendChild(h);
+  } else if(state.tool){
+    const t=TOOLS.find(k=>k.id===state.tool);
+    palTitle.textContent=t.label+" — options";
+    if(t.opts){ const w=document.createElement("div");
+      w.innerHTML=`<div class="phint">${t.opts.title}</div>`;
+      const row=document.createElement("div"); row.className="popt";
+      const choices=t.opts.kind==="sizes"?["1","2","3","4","6"]:t.opts.choices;
+      choices.forEach(ch=>{ const b=document.createElement("button"); b.textContent=t.opts.kind==="sizes"?ch+"×":ch;
+        if(state.toolOpt[t.id]===ch)b.classList.add("on");
+        b.onclick=()=>{ state.toolOpt[t.id]=ch; row.querySelectorAll("button").forEach(x=>x.classList.remove("on")); b.classList.add("on"); renderStatus(); };
+        row.appendChild(b); });
+      w.appendChild(row); palBody.appendChild(w);
+    }
+    if(t.hint){ const h=document.createElement("div"); h.className="phint"; h.textContent=t.hint; palBody.appendChild(h); }
+    if(!t.opts&&!t.hint){ const h=document.createElement("div"); h.className="phint"; h.textContent="No options — just tap the map."; palBody.appendChild(h); }
+  }
+}
+function renderStatus(){
+  const tn=id=>TOOLS.find(t=>t.id===id), cn=id=>CATS.find(c=>c.id===id);
+  document.getElementById("st-tool").textContent = state.tool? tn(state.tool).label+(state.toolOpt[state.tool]?" ("+state.toolOpt[state.tool]+")":"") : "—";
+  document.getElementById("st-cat").textContent = state.category? cn(state.category).label : "—";
+  document.getElementById("st-tile").textContent = state.tile? state.tile.name : "—";
+}
+dockPalette(); renderPalette(); renderStatus();
+</script>
+</body>
+</html>

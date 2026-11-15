@@ -1,0 +1,356 @@
+diff --git a/FUNCTION_BOOK_ADDENDUM.md b/FUNCTION_BOOK_ADDENDUM.md
+index eced2f5..5520245 100644
+--- a/FUNCTION_BOOK_ADDENDUM.md
++++ b/FUNCTION_BOOK_ADDENDUM.md
+@@ -9,5 +9,6 @@ Rules unchanged: no hold-to-magnify scope, no auto-hide HUD (P / button / View m
+ | Shrine overview markers (full / dim / hidden) | `shrineState`, `drawShrines` | `shrines_client_test.js` |
+ | Areas 100x100, 3x3 live window, feather | `areaOf`, `areaAwake`, `areaLive`, `areaFeather` | `areas_client_test.js` |
+ | Day/night, compass, waypoint ring | `dayPhase`, `updateCompass`, `drawWaypointRing` | `world_life_client_test.js` |
++| "I'm stuck" rescue — instant teleport to nearest safe ground (dry, standable, not hazard) | `_safe_at`, `_near_safe`, `/api/play/unstuck`, `playUnstuck`, `#btn-unstuck` (Play menu, runs only) | `unstuck_test.py` |
+ 
+ Assumptions: shrine spacing is clamped to a third of the map diagonal (a full in-game day of walking exceeds any map); the engine `MAP_MAX` is still 500, so the 1100x1100 world needs that cap raised and performance-tested.
+diff --git a/crumbs_hud.py b/crumbs_hud.py
+index 3828c22..7aaa140 100644
+--- a/crumbs_hud.py
++++ b/crumbs_hud.py
+@@ -6501,6 +6501,49 @@ def _near_walkable(sx, sy, radius=4):
+     return None
+ 
+ 
++def _safe_at(tx, ty):
++    """Rescue landing rules — where an "I'm stuck" teleport may put the
++    hero: standable by the movement rules (_walkable), DRY (no water at
++    all, not even a wading tile — the shoreline, not the shallows), and
++    not dangerous: no painted hazard cell (the v5.46 hazard layer is
++    collision-blocked too, but a rescue never lands on one on purpose)
++    and no tile a hazard rule would kill on (see _check_rules)."""
++    if not _walkable(tx, ty):
++        return False
++    if _swim_at(tx, ty) or _deep_at(tx, ty):
++        return False
++    if world.hazard_layer[ty][tx]:
++        return False
++    for r in game_rules:
++        if (r.get("kind") == "hazard"
++                and _tile_at_any_layer(tx, ty) == r.get("tile")):
++            return False
++    return True
++
++
++def _near_safe(sx, sy):
++    """Nearest safe tile to (sx, sy), ring by ring (Chebyshev) — the
++    _near_walkable search aimed at _safe_at and widened to the whole
++    map, so a hero dropped in the middle of a big lake still reaches a
++    shore. The hero's own cell is never the answer (rings start at 1):
++    a hero stuck standing on safe ground is boxed in, and the rescue
++    has to take him somewhere else. None when no other safe tile
++    exists."""
++    if not isinstance(sx, int) or not isinstance(sy, int):
++        return None
++    if not (0 <= sx < world.width and 0 <= sy < world.height):
++        return None
++    far = max(sx, world.width - 1 - sx, sy, world.height - 1 - sy)
++    for r in range(1, far + 1):
++        for dy in range(-r, r + 1):
++            for dx in range(-r, r + 1):
++                if max(abs(dx), abs(dy)) != r:
++                    continue
++                if _safe_at(sx + dx, sy + dy):
++                    return [sx + dx, sy + dy]
++    return None
++
++
+ # -- v5.47: patrol validation shared by create + merge (Melody's
+ # "connect these patrol stops?" suggestion). Same rules, one place.
+ def _validate_patrol_points(pts_in):
+@@ -13174,6 +13217,22 @@ class Handler(BaseHTTPRequestHandler):
+             play["tx"], play["ty"] = s["x"], s["y"]
+             return self._send_json({"ok": True, "x": s["x"], "y": s["y"]})
+ 
++        if path == "/api/play/unstuck":
++            # "I'm stuck" rescue (Ball Room playtest feedback, 2026-10-22):
++            # deep water blocks every legal move until SWIM_UNLOCKED, so a
++            # hero dropped there (portal, pocket spawn, a map painted under
++            # him) is hard-stuck. Same authority as /api/play/teleport: the
++            # server picks the landing — nearest _safe_at tile — and the
++            # client only moves the hero sprite to the answer.
++            if not play["active"]:
++                return self._send_json({"ok": False, "error": "play mode not active"}, 400)
++            spot = _near_safe(play["tx"], play["ty"])
++            if not spot:
++                return self._send_json({"ok": False, "error": "no safe ground on this map"}, 400)
++            play["tx"], play["ty"] = spot
++            _log_event(f"unstuck rescue to {spot[0]},{spot[1]}")
++            return self._send_json({"ok": True, "x": spot[0], "y": spot[1]})
++
+         if path == "/api/play/move":
+             if not play["active"]:
+                 return self._send_json({"ok": False, "error": "play mode not active"}, 400)
+diff --git a/editor.html b/editor.html
+index ae837eb..0a1c9c9 100644
+--- a/editor.html
++++ b/editor.html
+@@ -838,6 +838,7 @@ window.CRUMBS_TESTER_SHELL = ("%%TESTER_SHELL%%" === "1");
+                   background: rgba(20,20,28,.92); border: 1px solid #3a3a48; border-radius: 12px; padding: 8px; color: #ddd;
+                   font: 12px/1.4 ui-monospace, Consolas, monospace; display: flex; flex-direction: column; gap: 6px; }
+   #flight-panel[hidden] { display: none; }
++  #btn-unstuck[hidden] { display: none; }
+   body.clean #flight-panel, body.clean #flight-toggle { display: none !important; }
+   #flight-panel .fl-row { display: flex; gap: 4px; flex-wrap: wrap; }
+   #flight-panel button { min-height: 0; height: 30px; padding: 0 8px; border-radius: 8px; font-size: 12px; background: rgba(42,42,42,.9);
+@@ -3780,6 +3781,8 @@ window.CRUMBS_TESTER_SHELL = ("%%TESTER_SHELL%%" === "1");
+ </div>
+ <div id="m-play" class="menu-drop">
+   <button id="btn-play" title="Walk the map">&#9654; Play</button>
++  <hr>
++  <button id="btn-unstuck" hidden title="Teleport to the nearest safe ground">&#127384; I'm stuck — nearest safe ground</button>
+ </div>
+ <!-- v5.33: the old Setup menu is now Animation — one home for the animator.
+      v5.37: beginner/advanced mode toggle; every animator control lives here. -->
+@@ -5421,6 +5424,24 @@ async function shrineTravel(id) {
+     playGoMode("ground"); await wait();
+   } finally { shrineBusy = false; }
+ }
++// "I'm stuck" rescue (Ball Room playtest feedback, 2026-10-22): a hero in
++// deep water has no legal move until SWIM_UNLOCKED, so walking out is not
++// an option. The server picks the nearest safe ground (/api/play/unstuck,
++// like the shrine teleport the server is the authority); the client just
++// lands the hero there — instantly, no flight. Lives in the Play menu on
++// purpose: the mobile HUD gets no new floating button.
++async function playUnstuck() {
++  if (!playMode || !hero || playOver) return;
++  if (heroTimer) { clearTimeout(heroTimer); heroTimer = null; }   // a walk in progress is cancelled — we are teleporting
++  const r = await api("/api/play/unstuck", {}).catch(() => null);
++  if (r && r.ok) {
++    hero = { x: r.x, y: r.y }; playCam = null; playLastHero = null;
++    heroSwimming = false; heroInDeep = false;
++    refreshSight();
++    render();
++    toast("🆘 safe ground — you're out");
++  } else toast("no safe ground could be found on this map");
++}
+ function drawShrines() {
+   if (!shrineList.length || !rgActive) return;
+   const k = rgScale;
+@@ -10426,6 +10447,7 @@ async function togglePlay() {
+     await syncInv();   // v5.13: pack + gold onto the HUD
+     // "can't reach" confusion was play mode intercepting taps — paint tools rest now
+     $("btn-play").classList.add("on");
++    $("btn-unstuck").hidden = false;   // the rescue lives in the Play menu for the length of the run
+     $("budget-strip").hidden = true;   // v5.50.14: meters owns this corner during a run
+     // v5.47: full map for the run — the panel UI hides, the FAB becomes Stop
+     // v5.50: the renderer hides its own panels (sheet: closed; trays: shut)
+@@ -10450,6 +10472,7 @@ async function togglePlay() {
+     $("mission-hud").hidden = true; missionDanger = new Set();  // v5.12
+     updateDpad();   // v3.7: hide the touch controls (pad loop self-stops)
+     $("btn-play").classList.remove("on");
++    $("btn-unstuck").hidden = true;
+     // v5.47: the panel UI comes back, the FAB becomes Play again
+     // v5.50: the renderer brings its own panels back (trays stay shut)
+     PanelSys.renderer().reopen();
+@@ -10467,6 +10490,7 @@ async function togglePlay() {
+   render();
+ }
+ $("btn-play").onclick = togglePlay;
++$("btn-unstuck").onclick = () => { closeOverlays(); playUnstuck(); };
+ // v5.29: build-break — paint while play is active (Lloyd's feedback #12).
+ // Chosen approach: unlock the brush with the simulation PAUSED — not save-state
+ // snapshot/restore. Why: a snapshot would have to serialize the whole server
+diff --git a/tests/unstuck_test.py b/tests/unstuck_test.py
+new file mode 100644
+index 0000000..f2f4e6d
+--- /dev/null
++++ b/tests/unstuck_test.py
+@@ -0,0 +1,192 @@
++#!/usr/bin/env python3
++"""unstuck_test.py — "I'm stuck" rescue tests. Run: python3 unstuck_test.py
++Covers: _safe_at landing rules (dry, standable, not hazard, not solid),
++_near_safe ring search (lake shore, shallows skipped, boxed-in hero,
++hazard rings, whole-map failure), and the client/server wiring contract
++(/api/play/unstuck endpoint + the Play-menu button).
++Pure functions + source reads only — no server, no network, no user data.
++"""
++import os
++import sys
++
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
++sys.path.insert(0, HERE)
++
++import crumbs_hud as h
++import crumbs_core as core
++
++PASS, FAIL = 0, 0
++
++
++def check(name, cond, detail=""):
++    global PASS, FAIL
++    if cond:
++        PASS += 1
++        print(f"  ok: {name}")
++    else:
++        FAIL += 1
++        print(f"  FAIL: {name} {detail}")
++
++
++def _find_tid(label, **want):
++    """First loaded tile whose properties match every want flag."""
++    for tid in sorted(h.assets.tiles, key=str):
++        p = h.assets.tiles[tid].get("properties", {})
++        if all(bool(p.get(k)) == v for k, v in want.items()):
++            return tid
++    raise SystemExit(f"fixture tile missing: {label}")
++
++
++LAND = _find_tid("dry land", swim=False, deep=False, solid=False)
++LAND_B = None
++for _tid in sorted(h.assets.tiles, key=str):
++    _p = h.assets.tiles[_tid].get("properties", {})
++    if (not _p.get("swim") and not _p.get("deep") and not _p.get("solid")
++            and _tid != LAND):
++        LAND_B = _tid
++        break
++WATER = _find_tid("shallow water", swim=True, deep=False)
++DEEP = _find_tid("deep water", deep=True)
++WALL = _find_tid("solid wall", solid=True)
++
++
++def make_world(fill=LAND, size=12):
++    w = core.WorldMap(size, size, h.assets)
++    for y in range(size):
++        for x in range(size):
++            w.data[y][x] = fill
++    return w
++
++
++def paint(w, tid, x0, y0, x1, y1):
++    for y in range(y0, y1 + 1):
++        for x in range(x0, x1 + 1):
++            w.data[y][x] = tid
++
++
++def ring(w, cx, cy, r, tid):
++    for dy in range(-r, r + 1):
++        for dx in range(-r, r + 1):
++            if max(abs(dx), abs(dy)) == r:
++                w.data[cy + dy][cx + dx] = tid
++
++
++def cheb(a, b):
++    return max(abs(a[0] - b[0]), abs(a[1] - b[1]))
++
++
++old_world, old_rules = h.world, h.game_rules
++try:
++    print("== fixtures ==")
++    check("LAND_B fixture found (a second dry tile)", LAND_B is not None)
++    check("deep water blocks while SWIM_UNLOCKED is False",
++          h.SWIM_UNLOCKED is False)
++
++    print("== _safe_at on open land ==")
++    h.world = make_world()
++    h.game_rules = []
++    check("dry land is safe", h._safe_at(5, 5))
++    check("off-map is not safe", not h._safe_at(-1, 0)
++          and not h._safe_at(12, 0) and not h._safe_at(0, 12))
++
++    print("== water is never a landing ==")
++    h.world.data[5][5] = WATER
++    check("shallow water is walkable (wading)", h._walkable(5, 5))
++    check("shallow water is NOT safe (rescue lands dry)", not h._safe_at(5, 5))
++    h.world.data[5][5] = DEEP
++    check("deep water is not walkable", not h._walkable(5, 5))
++    check("deep water is NOT safe", not h._safe_at(5, 5))
++    h.world.data[5][5] = WALL
++    check("a wall is NOT safe", not h._safe_at(5, 5))
++    h.world.data[5][5] = LAND
++    h.world.collision_layer[5][5] = True
++    check("a collision-blocked tile is NOT safe", not h._safe_at(5, 5))
++
++    print("== hazards are never a landing ==")
++    h.world = make_world()
++    h.world.hazard_layer[5][5] = True
++    check("painted hazard cell still walks (layer alone does not block)",
++          h._walkable(5, 5))
++    check("painted hazard cell is NOT safe", not h._safe_at(5, 5))
++    h.world = make_world()
++    check("rule-hazard precondition: ring tile is dry land",
++          h._walkable(5, 4) and h._safe_at(5, 4))
++    ring(h.world, 5, 5, 1, LAND_B)
++    h.game_rules = [{"kind": "hazard", "tile": LAND_B, "text": "boom"}]
++    check("rule-hazard tile still walks (rules kill on arrival, not by block)",
++          h._walkable(5, 4))
++    check("rule-hazard tile is NOT safe", not h._safe_at(5, 4))
++    spot = h._near_safe(5, 5)
++    check("rescue steps over a hazard ring", spot is not None
++          and cheb(spot, (5, 5)) == 2, f"got {spot}")
++    h.game_rules = []
++
++    print("== the lake: nearest shore, straight from the middle ==")
++    h.world = make_world()
++    paint(h.world, DEEP, 3, 3, 7, 7)   # 5x5 deep lake, hero at its center
++    spot = h._near_safe(5, 5)
++    check("a shore is found", spot is not None)
++    check("the shore is the closest ring (3)", spot is not None
++          and cheb(spot, (5, 5)) == 3, f"got {spot}")
++    check("the landing is safe", spot is not None
++          and h._safe_at(spot[0], spot[1]))
++    check("the landing is dry land, not water", spot is not None
++          and h.world.data[spot[1]][spot[0]] == LAND)
++
++    print("== shallows do not count as shore ==")
++    h.world = make_world()
++    paint(h.world, WATER, 3, 3, 7, 7)  # shallow apron…
++    paint(h.world, DEEP, 4, 4, 6, 6)   # …around a deep heart
++    spot = h._near_safe(5, 5)
++    check("rescue skips the shallows to dry land", spot is not None
++          and cheb(spot, (5, 5)) == 3
++          and h.world.data[spot[1]][spot[0]] == LAND, f"got {spot}")
++
++    print("== boxed in on safe ground ==")
++    h.world = make_world()
++    ring(h.world, 5, 5, 1, WALL)
++    check("hero's own tile is safe ground", h._safe_at(5, 5))
++    spot = h._near_safe(5, 5)
++    check("own cell is never the answer — rescue leaves the box",
++          spot is not None and cheb(spot, (5, 5)) == 2, f"got {spot}")
++
++    print("== corner lake (bounds) ==")
++    h.world = make_world()
++    paint(h.world, DEEP, 0, 0, 2, 2)
++    spot = h._near_safe(1, 1)
++    check("corner rescue stays on the map", spot is not None
++          and cheb(spot, (1, 1)) == 2 and h._safe_at(spot[0], spot[1]),
++          f"got {spot}")
++
++    print("== no safe ground ==")
++    h.world = make_world(fill=DEEP)
++    check("a whole map of deep water has no rescue", h._near_safe(5, 5) is None)
++    h.world.data[5][5] = LAND
++    check("only the hero's own tile safe still means no rescue",
++          h._near_safe(5, 5) is None)
++
++    print("== bad input ==")
++    check("non-int origin -> None", h._near_safe("a", None) is None)
++    check("off-map origin -> None", h._near_safe(-3, 99) is None)
++finally:
++    h.world = old_world
++    h.game_rules = old_rules
++
++print("== wiring contract ==")
++with open(os.path.join(HERE, "crumbs_hud.py")) as f:
++    py_src = f.read()
++with open(os.path.join(HERE, "editor.html")) as f:
++    html_src = f.read()
++check("server registers /api/play/unstuck", '"/api/play/unstuck"' in py_src)
++check("server rescue is gated on an active run",
++      'play mode not active' in py_src)
++check("Play menu carries the stuck button", 'id="btn-unstuck"' in html_src)
++check("button is labelled for a stuck player",
++      "I'm stuck — nearest safe ground" in html_src)
++check("client calls the rescue endpoint",
++      'api("/api/play/unstuck"' in html_src)
++check("no new floating HUD button (control lives in the Play menu)",
++      html_src.count('id="btn-unstuck"') == 1)
++
++print(f"\n{PASS} passed, {FAIL} failed")
++sys.exit(1 if FAIL else 0)

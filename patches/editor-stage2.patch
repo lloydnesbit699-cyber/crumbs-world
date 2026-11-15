@@ -1,0 +1,272 @@
+--- a/editor.html
++++ b/editor.html
+@@ -21770,10 +21770,11 @@
+ })();
+ </script>
+ <script>
+-// v5.67 stage 1: new-console layout shell — ADDITIVE ONLY.
+-// Wrapped in an IIFE; touches only nwc-* element ids. Reads and writes no
+-// existing globals. The palette bar is a control surface: it never owns editor
+-// state (Stage 2 wires live tiles/tools into it).
++// v5.67 stage 2: live wiring for the new-console layout.
++// Wrapped in an IIFE; touches only nwc-* element ids plus REAL editor controls
++// (layer tabs, subcat chips, tool buttons) via .click() — the same code paths a
++// manual tap takes. The palette bar stays a control surface: it never owns
++// editor state, it mirrors and drives the real one.
+ (function(){
+ "use strict";
+ var pal=document.getElementById("nwc-palette");
+@@ -21786,27 +21787,29 @@
+     catsEl=document.getElementById("nwc-cat-grid"),
+     toolsEl=document.getElementById("nwc-tool-grid");
+ 
+-/* v5.67 stage 1: Lloyd's approved seven categories (full taxonomy: audit §7). */
++/* v5.67 stage 2: live mapping — each category drives the real layer tab +
++   subcategory chip (audit §7), then mirrors the real strip swatches. */
+ var CATS=[
+-  {id:"walls",label:"Walls",ico:"🧱",n:14},
+-  {id:"floors",label:"Floors",ico:"🟩",n:14},
+-  {id:"objects",label:"Objects",ico:"📦",n:12},
+-  {id:"characters",label:"Characters",ico:"🧑",n:10},
+-  {id:"creatures",label:"Creatures",ico:"👾",n:10},
+-  {id:"colors",label:"Colors",ico:"🎨",n:12},
+-  {id:"collision",label:"Collision",ico:"🚧",n:3}
++  {id:"walls",label:"Walls",ico:"🧱",layer:"tiles",chip:"Walls"},
++  {id:"floors",label:"Floors",ico:"🟩",layer:"tiles",chip:"Floors"},
++  {id:"objects",label:"Objects",ico:"📦",layer:"objects",chip:"All"},
++  {id:"characters",label:"Characters",ico:"🧑",layer:"characters",chip:"All"},
++  {id:"creatures",label:"Creatures",ico:"👾",layer:"characters",chip:"Creatures"},
++  {id:"colors",label:"Colors",ico:"🎨",layer:"colors",chip:null},
++  {id:"collision",label:"Collision",ico:"🚧",layer:"collision",chip:null}
+ ];
+-/* v5.67 stage 1: mirrors the real tray-right buttons (audit §8). Paint has no
+-   button — painting is the default mode after picking a tile — so it carries
+-   brush options as a shell. */
++/* v5.67 stage 2: each tool delegates to its real handler (audit §8). Paint has
++   no button — painting is the default brush — so it calls setBrushTool.
++   Brush size has no real counterpart in the editor (no brush-size variable
++   exists), so Paint/Eraser carry hints instead of size options. */
+ var TOOLS=[
+-  {id:"select",label:"Select",ico:"⌖",hint:"Tap anything placed on the map to inspect it."},
+-  {id:"paint",label:"Paint",ico:"🖌",opts:["1×","2×","3×","4×"],optTitle:"Brush size"},
+-  {id:"eraser",label:"Eraser",ico:"🧽",opts:["1×","2×","3×","4×"],optTitle:"Eraser size"},
+-  {id:"height",label:"Height",ico:"⛰",opts:["Raise","Lower","Flatten"],optTitle:"Mode"},
+-  {id:"portal",label:"Portal",ico:"🌀",hint:"Tap a door/cave tile, then tap its destination."},
+-  {id:"patrol",label:"Patrol",ico:"🚶",hint:"Tap tiles to lay a route, Done ✓ when finished."},
+-  {id:"pan",label:"Pan",ico:"✋",hint:"Drag the map to move around."}
++  {id:"select",label:"Select",ico:"⌖",btn:"btn-select",hint:"Tap anything placed on the map to inspect it."},
++  {id:"paint",label:"Paint",ico:"🖌",brush:"paint",hint:"Pick a tile from a category on the left, then paint the map."},
++  {id:"eraser",label:"Eraser",ico:"🧽",btn:"btn-eraser",hint:"Toggles the eraser — tap again to hand your brush back."},
++  {id:"height",label:"Height",ico:"⛰",btn:"btn-height",opts:[["raise","Raise"],["lower","Lower"],["flatten","Flatten"]],optTitle:"Sculpt mode"},
++  {id:"portal",label:"Portal",ico:"🌀",btn:"btn-portal",hint:"Tap a door/cave tile, then tap its destination."},
++  {id:"patrol",label:"Patrol",ico:"🚶",btn:"btn-patrol",hint:"Tap one of your placed characters, then his stops, then Done ✓."},
++  {id:"pan",label:"Pan",ico:"✋",btn:"btn-pan",hint:"Drag the map to move around."}
+ ];
+ 
+ function markOn(sel,el,id){
+@@ -21852,65 +21855,146 @@
+   });
+ })();
+ 
+-function shellTile(cat,i){
+-  /* v5.67 stage 1 placeholder — Stage 2 renders live tiles here */
+-  var d=document.createElement("div");d.className="nwc-ptile";
+-  var pi=document.createElement("div");pi.className="nwc-pi";pi.textContent=cat.ico;
+-  var pl=document.createElement("div");pl.className="nwc-pl";pl.textContent=cat.label+" "+(i+1);
+-  d.appendChild(pi);d.appendChild(pl);
+-  d.title=cat.label+" "+(i+1)+" — live tiles land in Stage 2";
+-  d.onclick=function(){
+-    var ns=palBody.querySelectorAll(".nwc-ptile"),k;
+-    for(k=0;k<ns.length;k++){ns[k].classList.remove("on");}
+-    d.classList.add("on");
+-  };
+-  return d;
++/* v5.67 stage 2: drive the REAL layer tab + subcategory chip — exactly what a
++   manual tap does. The tray strip rebuilds itself; the palette then mirrors it. */
++function clickSubChip(prefix){
++  var chips=document.querySelectorAll("#subcat-row .subcat-chip"),i,tx;
++  for(i=0;i<chips.length;i++){
++    tx=(chips[i].textContent||"").trim();
++    if(tx===prefix||tx.indexOf(prefix+" ")===0||tx.indexOf(prefix+"(")===0){chips[i].click();return true;}
++  }
++  return false;
++}
++var nwcCurCat=null;
++function activateCategory(cat){
++  nwcCurCat=cat;
++  var si=document.getElementById("strip-search");
++  if(si&&si.value){si.value="";si.dispatchEvent(new Event("input",{bubbles:true}));}
++  var lb=document.querySelector('#layer-seg button[data-layer="'+cat.layer+'"]');
++  if(lb){lb.click();}
++  if(cat.chip){clickSubChip(cat.chip);}
++  renderLiveTiles(cat);
++  openPalette();
++}
++/* v5.67 stage 2: the palette shows the REAL tiles — clones of the tray strip's
++   own swatches (same thumbnails, same order). A tap on a clone fires the
++   ORIGINAL swatch's onclick, so the outcome is identical to tapping the tray
++   strip (one selectTile path, audit §7). cloneNode never copies the onclick
++   property, so clones are clean slates we wire ourselves. */
++function liveSwatchSource(cat){
++  return cat.layer==="collision"
++    ? document.querySelectorAll("#collide-palette .sw")
++    : document.querySelectorAll("#paint-strip .sw");
+ }
+-function renderPaletteShell(kind,item){
++function renderLiveTiles(cat){
+   palBody.innerHTML="";
+-  var h,wrap,row,b,i;
+-  if(kind==="cat"){
+-    palTitle.textContent=item.label+" — tap a tile";
+-    wrap=document.createElement("div");wrap.className="nwc-pgrid";
+-    for(i=0;i<item.n;i++){wrap.appendChild(shellTile(item,i));}
+-    palBody.appendChild(wrap);
+-    h=document.createElement("div");h.className="nwc-phint";
+-    h.textContent=item.n+" slots — live "+item.label.toLowerCase()+" tiles land in Stage 2";
++  palTitle.textContent=cat.label+" — tap a tile";
++  var wrap=document.createElement("div");wrap.className="nwc-pgrid";
++  var src=liveSwatchSource(cat),i;
++  for(i=0;i<src.length;i++){
++    (function(orig){
++      var c=orig.cloneNode(true);
++      c.removeAttribute("id");
++      c.classList.add("nwc-ptile");
++      c.classList.toggle("on",orig.classList.contains("sel"));
++      c.onclick=function(){
++        if(typeof orig.onclick==="function"){orig.onclick();}
++        syncLiveSel(cat,wrap);
++      };
++      wrap.appendChild(c);
++    })(src[i]);
++  }
++  palBody.appendChild(wrap);
++  var h=document.createElement("div");h.className="nwc-phint";
++  h.textContent=src.length?(src.length+" tiles — the same tiles as the tray strip"):"no tiles here yet";
++  palBody.appendChild(h);
++}
++function syncLiveSel(cat,wrap){
++  /* the real onclick rebuilt the strip synchronously — mirror its .sel */
++  var fresh=liveSwatchSource(cat),
++      tiles=wrap.querySelectorAll(".nwc-ptile"),k,selIdx=-1;
++  if(fresh.length!==tiles.length){renderLiveTiles(cat);return;}
++  for(k=0;k<fresh.length;k++){if(fresh[k].classList.contains("sel")){selIdx=k;break;}}
++  for(k=0;k<tiles.length;k++){tiles[k].classList.toggle("on",k===selIdx);}
++}
++/* v5.67 stage 2: tool cells delegate to the real handlers — a tap here IS a
++   tap on the tray's own button (audit §8). */
++function activateTool(tool){
++  if(tool.btn){
++    var b=document.getElementById(tool.btn);
++    if(b){b.click();}
++  }else if(tool.brush&&window.setBrushTool){
++    window.setBrushTool(tool.brush);
++  }
++  renderToolPalette(tool);
++  openPalette();
++}
++/* v5.67 stage 2: Height +/−/× labels live in the main script (const
++   HEIGHT_MODE_LABEL, script-scoped) — the palette reads the real button's text
++   and cycles it through real clicks until the wanted mode lands. */
++var NWC_HEIGHT_LABELS={raise:"Height +",lower:"Height \u2212",flatten:"Height \u00d7"};
++function setHeightMode(mode){
++  var b=document.getElementById("btn-height");if(!b){return;}
++  if(!b.classList.contains("on")){b.click();}
++  var target=NWC_HEIGHT_LABELS[mode],k;
++  for(k=0;k<4;k++){
++    if(b.textContent===target){break;}
++    b.click();
++  }
++  markHeightOpt();
++}
++function markHeightOpt(){
++  var b=document.getElementById("btn-height");if(!b){return;}
++  var btns=palBody.querySelectorAll("[data-nwc-hmode]"),k;
++  for(k=0;k<btns.length;k++){
++    btns[k].classList.toggle("on",NWC_HEIGHT_LABELS[btns[k].getAttribute("data-nwc-hmode")]===b.textContent);
++  }
++}
++function renderToolPalette(tool){
++  palBody.innerHTML="";
++  palTitle.textContent=tool.label+" — options";
++  var h,row,i;
++  if(tool.opts){
++    h=document.createElement("div");h.className="nwc-phint";h.textContent=tool.optTitle;
+     palBody.appendChild(h);
+-  }else{
+-    palTitle.textContent=item.label+" — options";
+-    if(item.opts){
+-      h=document.createElement("div");h.className="nwc-phint";h.textContent=item.optTitle;
+-      palBody.appendChild(h);
+-      row=document.createElement("div");row.className="nwc-popt";
+-      for(i=0;i<item.opts.length;i++){
+-        (function(label){
+-          var bb=document.createElement("button");bb.textContent=label;
+-          bb.onclick=function(){
+-            var bs=row.querySelectorAll("button"),k;
+-            for(k=0;k<bs.length;k++){bs[k].classList.remove("on");}
+-            bb.classList.add("on");
+-          };
+-          row.appendChild(bb);
+-        })(item.opts[i]);
+-      }
+-      palBody.appendChild(row);
+-    }
+-    if(item.hint){
+-      h=document.createElement("div");h.className="nwc-phint";h.textContent=item.hint;
+-      palBody.appendChild(h);
++    row=document.createElement("div");row.className="nwc-popt";
++    for(i=0;i<tool.opts.length;i++){
++      (function(key,label){
++        var bb=document.createElement("button");
++        bb.textContent=label;bb.setAttribute("data-nwc-hmode",key);
++        bb.onclick=function(){setHeightMode(key);};
++        row.appendChild(bb);
++      })(tool.opts[i][0],tool.opts[i][1]);
+     }
++    palBody.appendChild(row);
++    markHeightOpt();
++  }
++  if(tool.hint){
++    h=document.createElement("div");h.className="nwc-phint";h.textContent=tool.hint;
++    palBody.appendChild(h);
+   }
+ }
++/* v5.67 stage 2: the new surface follows the menubar's owner rule —
++   #menu-users stays hidden unless ME.is_owner (updateUserMenu). Mirror it, and
++   watch it, so testers never get the new tool surface. */
++function nwcSecLabel(el){return el&&el.previousElementSibling;}
++function applyNwcGating(){
++  var ownerBtn=document.getElementById("menu-users");
++  var owner=!!(ownerBtn&&!ownerBtn.hidden);
++  var hide=function(el,on){if(el){el.hidden=!!on;}};
++  hide(catsEl,!owner);hide(nwcSecLabel(catsEl),!owner);
++  hide(toolsEl,!owner);hide(nwcSecLabel(toolsEl),!owner);
++  hide(dockEl,!owner);
++  if(!owner){hide(fab,true);}else{fab.hidden=pal.hidden;}
++}
+ function buildCell(kind,item){
+   var d=document.createElement("div");d.className="nwc-cell";d.setAttribute("data-id",item.id);
+   var ico=document.createElement("div");ico.className="nwc-ico";ico.textContent=item.ico;
+   var lb=document.createElement("div");lb.className="nwc-lbl";lb.textContent=item.label;
+   d.appendChild(ico);d.appendChild(lb);
+   d.onclick=function(){
+-    if(kind==="cat"){markOn(".nwc-cell",catsEl,item.id);markOn(".nwc-cell",toolsEl,null);}
+-    else{markOn(".nwc-cell",toolsEl,item.id);markOn(".nwc-cell",catsEl,null);}
+-    renderPaletteShell(kind,item);openPalette();
++    if(kind==="cat"){markOn(".nwc-cell",catsEl,item.id);markOn(".nwc-cell",toolsEl,null);activateCategory(item);}
++    else{markOn(".nwc-cell",toolsEl,item.id);markOn(".nwc-cell",catsEl,null);activateTool(item);}
+   };
+   return d;
+ }
+@@ -21922,6 +22006,11 @@
+   var h=document.createElement("div");h.className="nwc-phint";
+   h.textContent="Tap a tile category (left) or a tool (right) — this strip becomes its palette. Drag ⠿ to float it, × to hide it.";
+   palBody.appendChild(h);
++  applyNwcGating();
++  var mu=document.getElementById("menu-users");
++  if(mu&&window.MutationObserver){
++    new MutationObserver(applyNwcGating).observe(mu,{attributes:true,attributeFilter:["hidden"]});
++  }
+ })();
+ })();
+ </script>

@@ -1,0 +1,1066 @@
+diff --git a/starter-dungeon.json b/content/maps/starter-dungeon.json
+similarity index 100%
+rename from starter-dungeon.json
+rename to content/maps/starter-dungeon.json
+diff --git a/starter-dungeon.rules.json b/content/maps/starter-dungeon.rules.json
+similarity index 100%
+rename from starter-dungeon.rules.json
+rename to content/maps/starter-dungeon.rules.json
+diff --git a/starter-maze.json b/content/maps/starter-maze.json
+similarity index 100%
+rename from starter-maze.json
+rename to content/maps/starter-maze.json
+diff --git a/starter-maze.rules.json b/content/maps/starter-maze.rules.json
+similarity index 100%
+rename from starter-maze.rules.json
+rename to content/maps/starter-maze.rules.json
+diff --git a/starter-village.json b/content/maps/starter-village.json
+similarity index 100%
+rename from starter-village.json
+rename to content/maps/starter-village.json
+diff --git a/starter-village.rules.json b/content/maps/starter-village.rules.json
+similarity index 100%
+rename from starter-village.rules.json
+rename to content/maps/starter-village.rules.json
+diff --git a/tutorial-dungeon.json b/content/maps/tutorial-dungeon.json
+similarity index 100%
+rename from tutorial-dungeon.json
+rename to content/maps/tutorial-dungeon.json
+diff --git a/tutorial-dungeon.rules.json b/content/maps/tutorial-dungeon.rules.json
+similarity index 100%
+rename from tutorial-dungeon.rules.json
+rename to content/maps/tutorial-dungeon.rules.json
+diff --git a/crumbs_hud.py b/crumbs_hud.py
+index cfccccd..18fee6b 100644
+--- a/crumbs_hud.py
++++ b/crumbs_hud.py
+@@ -545,7 +545,7 @@ def _update_changelog(current, limit=5):
+     # v5.21: newest-first CHANGELOG.md sections strictly newer than
+     # `current`, for the update dialog — Lloyd decides with the notes in
+     # front of him.
+-    raw = _update_fetch("CHANGELOG.md").decode("utf-8", "replace")
++    raw = _update_fetch("docs/CHANGELOG.md").decode("utf-8", "replace")
+     entries, cur = [], None
+     cur_v = _ver_tuple(current)
+ 
+@@ -12695,8 +12695,8 @@ class Handler(BaseHTTPRequestHandler):
+                                         "error": "unknown beginning"}, 400)
+             if beginning != "blank":
+                 source = starter_sources[beginning]
+-                source_map = os.path.join(SCRIPT_DIR, source + ".json")
+-                source_rules = os.path.join(SCRIPT_DIR, source + ".rules.json")
++                source_map = os.path.join(SCRIPT_DIR, "content", "maps", source + ".json")
++                source_rules = os.path.join(SCRIPT_DIR, "content", "maps", source + ".rules.json")
+                 target_map, target_rules = _vpath(name), _rules_path(name)
+                 created_map = created_rules = False
+                 try:
+diff --git a/deployment/configure_melody_prime.ps1 b/deployment/configure_melody_prime.ps1
+index f5f5520..ee03ef0 100644
+--- a/deployment/configure_melody_prime.ps1
++++ b/deployment/configure_melody_prime.ps1
+@@ -8,7 +8,7 @@ param([string]$Model = 'openai/gpt-oss-20b')
+ $ErrorActionPreference = 'Stop'
+ $repoDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+ $python = Join-Path $repoDir '.venv\Scripts\python.exe'
+-$keyFinder = Join-Path $repoDir 'melody_keyfinder.py'
++$keyFinder = Join-Path $repoDir 'tools\melody_keyfinder.py'
+ $proxy = Join-Path $repoDir 'tools\melody_prime_proxy.py'
+ $secretDir = Join-Path $env:LOCALAPPDATA 'CrumbsWorld\secrets'
+ $secretFile = Join-Path $secretDir 'groq-api-key.dpapi'
+@@ -19,7 +19,7 @@ foreach ($path in @($python,$keyFinder,$proxy)) {
+ 
+ # Ask the existing finder for the key through a captured process pipe. The
+ # value is never printed to the terminal or sent to a log.
+-$keyPlain = (& $python -c "import melody_keyfinder,os,sys; sys.stdout.write(os.environ.get('GROQ_API_KEY',''))") -join ''
++$keyPlain = (& $python -c "import os,sys; sys.path.insert(0, os.path.join(r'$repoDir', 'tools')); import melody_keyfinder; sys.stdout.write(os.environ.get('GROQ_API_KEY',''))") -join ''
+ if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($keyPlain)) {
+     Remove-Variable keyPlain -ErrorAction SilentlyContinue
+     throw 'melody_keyfinder.py did not find a usable key. Check its protected source file and configured search paths.'
+diff --git a/deployment/crumbs_ops_sentinel.ps1 b/deployment/crumbs_ops_sentinel.ps1
+index f635fea..adc9fea 100644
+--- a/deployment/crumbs_ops_sentinel.ps1
++++ b/deployment/crumbs_ops_sentinel.ps1
+@@ -56,7 +56,7 @@ function Get-OpsSnapshot {
+     } else {
+         Add-Check $items 'Python dependencies' 'FAIL' '.venv\Scripts\python.exe missing; run boots\crumbs-boot.ps1'
+     }
+-    $keyfinder = Join-Path $repoDir 'melody_keyfinder.py'
++    $keyfinder = Join-Path $repoDir 'tools\melody_keyfinder.py'
+     $brainMode = [Environment]::GetEnvironmentVariable('MELODY_BRAIN', 'User')
+     if (-not $brainMode) { $brainMode = [Environment]::GetEnvironmentVariable('MELODY_BRAIN', 'Process') }
+     if (Test-Path -LiteralPath $keyfinder -PathType Leaf) {
+@@ -97,7 +97,7 @@ function Get-OpsSnapshot {
+         default {
+             $brainReady = -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable('GROQ_API_KEY', 'User')) -or
+                 -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable('GROQ_API_KEY', 'Process'))
+-            if (-not $brainReady -and (Test-Path -LiteralPath (Join-Path $repoDir 'melody_keyfinder.py') -PathType Leaf)) {
++            if (-not $brainReady -and (Test-Path -LiteralPath (Join-Path $repoDir 'tools\melody_keyfinder.py') -PathType Leaf)) {
+                 $brainReady = $true
+             }
+             if (-not $brainReady) { $brainMissing += 'GROQ_API_KEY' }
+diff --git a/deployment/windows_harley_service.md b/deployment/windows_harley_service.md
+index 532137e..c415968 100644
+--- a/deployment/windows_harley_service.md
++++ b/deployment/windows_harley_service.md
+@@ -125,7 +125,7 @@ On Harley, from the repository root, run:
+ ```
+ 
+ The wizard loads the key from the extensionless `melody\not_trash` file in
+-the OneDrive Desktop checkout through `melody_keyfinder.py` (a Groq `gsk_`
++the OneDrive Desktop checkout through `tools\melody_keyfinder.py` (a Groq `gsk_`
+ credential is expected; an xAI Grok key is a different provider). It checks
+ that Groq accepts the key and selected model without sending a chat completion,
+ encrypts it for this Windows account, restricts the secret directory ACL,
+diff --git a/CHANGELOG.md b/docs/CHANGELOG.md
+similarity index 100%
+rename from CHANGELOG.md
+rename to docs/CHANGELOG.md
+diff --git a/docs/PHASE1_README.md b/docs/PHASE1_README.md
+index 126da5a..b2d7eb9 100644
+--- a/docs/PHASE1_README.md
++++ b/docs/PHASE1_README.md
+@@ -15,7 +15,7 @@ Prove the core property:
+ ## Test
+ 
+ ```text
+-python3 recovery_smoke_test.py
++python3 tests/recovery_smoke_test.py
+ ```
+ 
+ Expected:
+diff --git a/README.txt b/docs/README.txt
+similarity index 100%
+rename from README.txt
+rename to docs/README.txt
+diff --git a/melody_agent.py b/melody_agent.py
+index 137b5cf..97018ca 100644
+--- a/melody_agent.py
++++ b/melody_agent.py
+@@ -39,6 +39,9 @@ import urllib.error
+ # reads GROQ_API_KEY. The finder never prints the key itself.
+ if os.environ.get("MELODY_BRAIN", "").strip().lower() != "proxy":
+     try:
++        _tools_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools")
++        if _tools_dir not in sys.path:
++            sys.path.insert(0, _tools_dir)
+         import melody_keyfinder  # noqa: F401 -- loads GROQ_API_KEY into os.environ
+     except (ImportError, SyntaxError) as exc:
+         # Keep Melody's env-key/proxy backends available if the optional local
+diff --git a/build_starter_pack.py b/scripts/build_starter_pack.py
+similarity index 96%
+rename from build_starter_pack.py
+rename to scripts/build_starter_pack.py
+index 015f866..06a6ff5 100644
+--- a/build_starter_pack.py
++++ b/scripts/build_starter_pack.py
+@@ -19,10 +19,11 @@ import sys
+ 
+ from PIL import Image
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
+-SHEET = os.path.join(HERE, "shared_library", "utumno_sheet.png")
+-STRIP = os.path.join(HERE, "shared_library", "starter_pack.png")
+-REG = os.path.join(HERE, "shared_library.json")
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (scripts live in scripts/)
++sys.path.insert(0, ROOT)
++SHEET = os.path.join(ROOT, "shared_library", "utumno_sheet.png")
++STRIP = os.path.join(ROOT, "shared_library", "starter_pack.png")
++REG = os.path.join(ROOT, "shared_library.json")
+ BASE_ID = 70000
+ 
+ # numeric height per preset — mirrors crumbs_core.HEIGHT_DEFAULTS
+diff --git a/build_tutorial.py b/scripts/build_tutorial.py
+similarity index 93%
+rename from build_tutorial.py
+rename to scripts/build_tutorial.py
+index 84a0d53..3db7b84 100644
+--- a/build_tutorial.py
++++ b/scripts/build_tutorial.py
+@@ -17,10 +17,14 @@ Tile ids are resolved by NAME through AssetManager — never hardcoded.
+ """
+ import json
+ import os
++import sys
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (scripts live in scripts/)
++sys.path.insert(0, ROOT)
++MAPS = os.path.join(ROOT, "content", "maps")
+ 
+ import crumbs_core as core
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
+ W, H = 30, 20
+ 
+ # legend: # wall | . floor | , dark floor (goal marker) | ~ water
+@@ -88,7 +92,7 @@ def main():
+                 raise ValueError("unknown plan glyph %r" % ch)
+     assert entry and key_xy and door_xy and goal_xy, "plan must hold E, K, D, W"
+ 
+-    path = os.path.join(HERE, "tutorial-dungeon.json")
++    path = os.path.join(MAPS, "tutorial-dungeon.json")
+     assert world.save(path), path
+ 
+     rules = {
+@@ -110,7 +114,7 @@ def main():
+                   "weather": "clear"},
+         "meta": {"biome": "dungeon", "seed": None},
+     }
+-    with open(os.path.join(HERE, "tutorial-dungeon.rules.json"), "w") as f:
++    with open(os.path.join(MAPS, "tutorial-dungeon.rules.json"), "w") as f:
+         json.dump(rules, f, indent=2)
+     print("wrote tutorial-dungeon.json (30x20) + sidecar")
+     print("entry %s chest %s door %s goal %s" % (entry, key_xy, door_xy, goal_xy))
+diff --git a/make_starters.py b/scripts/make_starters.py
+similarity index 93%
+rename from make_starters.py
+rename to scripts/make_starters.py
+index d4e4dea..023d296 100644
+--- a/make_starters.py
++++ b/scripts/make_starters.py
+@@ -15,10 +15,14 @@ expects) so the eraser can restore the seed's ground.
+ import json
+ import os
+ import random
++import sys
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (scripts live in scripts/)
++sys.path.insert(0, ROOT)
++MAPS = os.path.join(ROOT, "content", "maps")
+ 
+ import crumbs_core as core
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
+ W, H = 40, 30
+ 
+ DEFAULT_TWEAKS = {"walk_ms": 140, "swim_mult": 3, "ghost": False,
+@@ -33,9 +37,9 @@ def tile_ids():
+ 
+ 
+ def write(world, fname, biome, seed):
+-    path = os.path.join(HERE, fname)
++    path = os.path.join(MAPS, fname)
+     assert world.save(path), fname
+-    sidecar = os.path.join(HERE, fname.replace(".json", ".rules.json"))
++    sidecar = os.path.join(MAPS, fname.replace(".json", ".rules.json"))
+     with open(sidecar, "w") as f:
+         json.dump({"tweaks": dict(DEFAULT_TWEAKS), "game": [],
+                    "world": json.loads(json.dumps(DEFAULT_WORLD)),
+diff --git a/sync.sh b/scripts/sync.sh
+similarity index 100%
+rename from sync.sh
+rename to scripts/sync.sh
+diff --git a/anim_advanced_client_test.js b/tests/anim_advanced_client_test.js
+similarity index 99%
+rename from anim_advanced_client_test.js
+rename to tests/anim_advanced_client_test.js
+index 6548563..59adcff 100644
+--- a/anim_advanced_client_test.js
++++ b/tests/anim_advanced_client_test.js
+@@ -17,7 +17,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ function extract(name) {
+   const start = html.indexOf("function " + name + "(");
+diff --git a/anim_advanced_test.py b/tests/anim_advanced_test.py
+similarity index 99%
+rename from anim_advanced_test.py
+rename to tests/anim_advanced_test.py
+index 4bec34f..0024b21 100644
+--- a/anim_advanced_test.py
++++ b/tests/anim_advanced_test.py
+@@ -28,7 +28,7 @@ import sys
+ import tempfile
+ import zipfile
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
+ sys.path.insert(0, HERE)
+ 
+ import crumbs_hud as h
+diff --git a/anim_client_test.js b/tests/anim_client_test.js
+similarity index 98%
+rename from anim_client_test.js
+rename to tests/anim_client_test.js
+index eec7d75..de4ece3 100644
+--- a/anim_client_test.js
++++ b/tests/anim_client_test.js
+@@ -10,7 +10,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ function extract(name) {
+   const start = html.indexOf("function " + name + "(");
+diff --git a/anim_palette_test.js b/tests/anim_palette_test.js
+similarity index 97%
+rename from anim_palette_test.js
+rename to tests/anim_palette_test.js
+index ef26539..8a672e3 100644
+--- a/anim_palette_test.js
++++ b/tests/anim_palette_test.js
+@@ -8,7 +8,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ function extract(name) {
+   const start = html.indexOf("function " + name + "(");
+diff --git a/anim_presets_test.py b/tests/anim_presets_test.py
+similarity index 98%
+rename from anim_presets_test.py
+rename to tests/anim_presets_test.py
+index b005b42..20ec767 100644
+--- a/anim_presets_test.py
++++ b/tests/anim_presets_test.py
+@@ -17,7 +17,7 @@ import os
+ import sys
+ import tempfile
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
+ sys.path.insert(0, HERE)
+ 
+ import crumbs_hud as h
+diff --git a/auth_test.py b/tests/auth_test.py
+similarity index 99%
+rename from auth_test.py
+rename to tests/auth_test.py
+index 021abc7..9c0f328 100644
+--- a/auth_test.py
++++ b/tests/auth_test.py
+@@ -13,7 +13,7 @@ import sys
+ import tempfile
+ import time
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
+ sys.path.insert(0, HERE)
+ 
+ import crumbs_hud as h
+diff --git a/brushbar_polish_test.js b/tests/brushbar_polish_test.js
+similarity index 98%
+rename from brushbar_polish_test.js
+rename to tests/brushbar_polish_test.js
+index 00546fb..c07b240 100644
+--- a/brushbar_polish_test.js
++++ b/tests/brushbar_polish_test.js
+@@ -8,7 +8,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ function extract(name) {
+   let start = html.indexOf("function " + name + "(");
+diff --git a/brushdock_test.js b/tests/brushdock_test.js
+similarity index 98%
+rename from brushdock_test.js
+rename to tests/brushdock_test.js
+index 63e84d3..fc7e8ab 100644
+--- a/brushdock_test.js
++++ b/tests/brushdock_test.js
+@@ -11,7 +11,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ function extract(name) {
+   let start = html.indexOf("function " + name + "(");
+diff --git a/bundle_hardening_test.py b/tests/bundle_hardening_test.py
+similarity index 89%
+rename from bundle_hardening_test.py
+rename to tests/bundle_hardening_test.py
+index 0040213..2b3aad9 100644
+--- a/bundle_hardening_test.py
++++ b/tests/bundle_hardening_test.py
+@@ -1,8 +1,12 @@
+ import io
+ import json
+ import os
++import sys
+ import zipfile
+ 
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
++sys.path.insert(0, HERE)
++
+ import crumbs_hud as h
+ 
+ 
+diff --git a/clipauto_client_test.js b/tests/clipauto_client_test.js
+similarity index 98%
+rename from clipauto_client_test.js
+rename to tests/clipauto_client_test.js
+index c147e09..67786f0 100644
+--- a/clipauto_client_test.js
++++ b/tests/clipauto_client_test.js
+@@ -9,7 +9,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ let PASS = 0, FAIL = 0;
+ function check(name, cond, detail) {
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..f81802e
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,11 @@
++"""pytest bootstrap: make the repo root importable for tests living in tests/.
++
++The suite imports crumbs_hud / crumbs_core / melody_agent directly; those
++modules stay at the repo root, so the root goes on sys.path here. Individual
++test files also carry their own HERE guard, so `python3 tests/x_test.py`
++works without pytest too.
++"""
++import os
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+diff --git a/core_smoke_test.py b/tests/core_smoke_test.py
+similarity index 99%
+rename from core_smoke_test.py
+rename to tests/core_smoke_test.py
+index 33fb446..1aa28c9 100644
+--- a/core_smoke_test.py
++++ b/tests/core_smoke_test.py
+@@ -9,7 +9,7 @@ import subprocess
+ import sys
+ import tempfile
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
+ sys.path.insert(0, HERE)
+ 
+ import crumbs_core as core
+diff --git a/Test-map.json b/tests/fixtures/Test-map.json
+similarity index 100%
+rename from Test-map.json
+rename to tests/fixtures/Test-map.json
+diff --git a/Test-map.json.backup b/tests/fixtures/Test-map.json.backup
+similarity index 100%
+rename from Test-map.json.backup
+rename to tests/fixtures/Test-map.json.backup
+diff --git a/height_sculpt_test.js b/tests/height_sculpt_test.js
+similarity index 98%
+rename from height_sculpt_test.js
+rename to tests/height_sculpt_test.js
+index f2ef0d0..9209f6f 100644
+--- a/height_sculpt_test.js
++++ b/tests/height_sculpt_test.js
+@@ -9,7 +9,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ function extract(name) {
+   let start = html.indexOf("function " + name + "(");
+diff --git a/hud_pass_test.js b/tests/hud_pass_test.js
+similarity index 97%
+rename from hud_pass_test.js
+rename to tests/hud_pass_test.js
+index f2fa85a..83612ec 100644
+--- a/hud_pass_test.js
++++ b/tests/hud_pass_test.js
+@@ -10,10 +10,10 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
+-const hud = fs.readFileSync(path.join(__dirname, "crumbs_hud.py"), "utf8");
+-const changelog = fs.readFileSync(path.join(__dirname, "CHANGELOG.md"), "utf8");
+-const melody = fs.readFileSync(path.join(__dirname, "melody_agent.py"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
++const hud = fs.readFileSync(path.join(__dirname, "..", "crumbs_hud.py"), "utf8");
++const changelog = fs.readFileSync(path.join(__dirname, "..", "docs", "CHANGELOG.md"), "utf8");
++const melody = fs.readFileSync(path.join(__dirname, "..", "melody_agent.py"), "utf8");
+ 
+ function extract(name) {
+   let start = html.indexOf("function " + name + "(");
+diff --git a/hud_sheet_test.py b/tests/hud_sheet_test.py
+similarity index 98%
+rename from hud_sheet_test.py
+rename to tests/hud_sheet_test.py
+index 9eaf309..97407cd 100644
+--- a/hud_sheet_test.py
++++ b/tests/hud_sheet_test.py
+@@ -9,7 +9,7 @@ semantic_test.py does.
+ import os
+ import sys
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
+ sys.path.insert(0, HERE)
+ 
+ import crumbs_core as core
+diff --git a/lastmap_test.js b/tests/lastmap_test.js
+similarity index 98%
+rename from lastmap_test.js
+rename to tests/lastmap_test.js
+index 6f5d5be..9e3b602 100644
+--- a/lastmap_test.js
++++ b/tests/lastmap_test.js
+@@ -13,7 +13,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ let PASS = 0, FAIL = 0;
+ function check(name, cond, detail) {
+diff --git a/logincard_test.js b/tests/logincard_test.js
+similarity index 96%
+rename from logincard_test.js
+rename to tests/logincard_test.js
+index 7d53c07..9110432 100644
+--- a/logincard_test.js
++++ b/tests/logincard_test.js
+@@ -15,7 +15,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ let PASS = 0, FAIL = 0;
+ function check(name, cond, detail) {
+diff --git a/melody_cobuild_client_test.js b/tests/melody_cobuild_client_test.js
+similarity index 97%
+rename from melody_cobuild_client_test.js
+rename to tests/melody_cobuild_client_test.js
+index 8152be3..470e37c 100644
+--- a/melody_cobuild_client_test.js
++++ b/tests/melody_cobuild_client_test.js
+@@ -8,7 +8,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ let PASS = 0, FAIL = 0;
+ function check(name, cond, detail) {
+diff --git a/melody_cobuild_test.py b/tests/melody_cobuild_test.py
+similarity index 98%
+rename from melody_cobuild_test.py
+rename to tests/melody_cobuild_test.py
+index b5c63bc..f9546d2 100644
+--- a/melody_cobuild_test.py
++++ b/tests/melody_cobuild_test.py
+@@ -14,7 +14,7 @@ import shutil
+ import sys
+ import tempfile
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
+ sys.path.insert(0, HERE)
+ os.environ["MELODY_BRAIN"] = "off"  # no network in tests
+ 
+diff --git a/melody_fabdodge_test.js b/tests/melody_fabdodge_test.js
+similarity index 97%
+rename from melody_fabdodge_test.js
+rename to tests/melody_fabdodge_test.js
+index 3faec07..98cff9e 100644
+--- a/melody_fabdodge_test.js
++++ b/tests/melody_fabdodge_test.js
+@@ -8,7 +8,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ let PASS = 0, FAIL = 0;
+ function check(name, cond, detail) {
+diff --git a/melody_hardening_test.py b/tests/melody_hardening_test.py
+similarity index 98%
+rename from melody_hardening_test.py
+rename to tests/melody_hardening_test.py
+index b245147..77dc112 100644
+--- a/melody_hardening_test.py
++++ b/tests/melody_hardening_test.py
+@@ -14,7 +14,7 @@ import shutil
+ import sys
+ import tempfile
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
+ sys.path.insert(0, HERE)
+ os.environ["MELODY_BRAIN"] = "off"  # default: no network in tests
+ 
+diff --git a/melody_maintenance_test.py b/tests/melody_maintenance_test.py
+similarity index 96%
+rename from melody_maintenance_test.py
+rename to tests/melody_maintenance_test.py
+index 5d32967..3dd0b46 100644
+--- a/melody_maintenance_test.py
++++ b/tests/melody_maintenance_test.py
+@@ -1,8 +1,12 @@
+ import json
+ import os
++import sys
+ import tempfile
+ import unittest
+ 
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
++sys.path.insert(0, HERE)
++
+ import melody_agent
+ 
+ 
+diff --git a/melody_npc_test.js b/tests/melody_npc_test.js
+similarity index 96%
+rename from melody_npc_test.js
+rename to tests/melody_npc_test.js
+index 7be583c..c7b9a0c 100644
+--- a/melody_npc_test.js
++++ b/tests/melody_npc_test.js
+@@ -8,8 +8,8 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
+-const py = fs.readFileSync(path.join(__dirname, "crumbs_hud.py"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
++const py = fs.readFileSync(path.join(__dirname, "..", "crumbs_hud.py"), "utf8");
+ 
+ let PASS = 0, FAIL = 0;
+ function check(name, cond, detail) {
+diff --git a/melody_playtest_test.py b/tests/melody_playtest_test.py
+similarity index 98%
+rename from melody_playtest_test.py
+rename to tests/melody_playtest_test.py
+index ee96b77..16ae6b1 100644
+--- a/melody_playtest_test.py
++++ b/tests/melody_playtest_test.py
+@@ -14,7 +14,7 @@ import shutil
+ import sys
+ import tempfile
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
+ sys.path.insert(0, HERE)
+ os.environ["MELODY_BRAIN"] = "off"  # no network in tests
+ 
+diff --git a/melody_suggest_test.py b/tests/melody_suggest_test.py
+similarity index 99%
+rename from melody_suggest_test.py
+rename to tests/melody_suggest_test.py
+index 0295bfa..b923dda 100644
+--- a/melody_suggest_test.py
++++ b/tests/melody_suggest_test.py
+@@ -12,7 +12,7 @@ import shutil
+ import sys
+ import tempfile
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
+ sys.path.insert(0, HERE)
+ os.environ["MELODY_BRAIN"] = "off"  # default: no network in tests
+ 
+diff --git a/melody_suggest_view_test.py b/tests/melody_suggest_view_test.py
+similarity index 98%
+rename from melody_suggest_view_test.py
+rename to tests/melody_suggest_view_test.py
+index cd3c857..47b2abc 100644
+--- a/melody_suggest_view_test.py
++++ b/tests/melody_suggest_view_test.py
+@@ -15,7 +15,7 @@ import shutil
+ import sys
+ import tempfile
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
+ sys.path.insert(0, HERE)
+ os.environ["MELODY_BRAIN"] = "off"  # default: no network in tests
+ 
+diff --git a/melody_tasks_client_test.js b/tests/melody_tasks_client_test.js
+similarity index 88%
+rename from melody_tasks_client_test.js
+rename to tests/melody_tasks_client_test.js
+index 7f33367..7dd977d 100644
+--- a/melody_tasks_client_test.js
++++ b/tests/melody_tasks_client_test.js
+@@ -1,6 +1,6 @@
+ const fs = require("fs");
+-const html = fs.readFileSync(__dirname + "/editor.html", "utf8");
+-const agent = fs.readFileSync(__dirname + "/melody_agent.py", "utf8");
++const html = fs.readFileSync(__dirname + "/../editor.html", "utf8");
++const agent = fs.readFileSync(__dirname + "/../melody_agent.py", "utf8");
+ 
+ const checks = [
+   ["workshop includes a persistent task list", /id="melody-tasks"/.test(html)],
+diff --git a/melody_test.py b/tests/melody_test.py
+similarity index 99%
+rename from melody_test.py
+rename to tests/melody_test.py
+index 5dff007..e6ee580 100644
+--- a/melody_test.py
++++ b/tests/melody_test.py
+@@ -10,7 +10,7 @@ import shutil
+ import sys
+ import tempfile
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
+ sys.path.insert(0, HERE)
+ os.environ["MELODY_BRAIN"] = "off"  # default: no network in tests
+ 
+diff --git a/melody_trueform_test.js b/tests/melody_trueform_test.js
+similarity index 98%
+rename from melody_trueform_test.js
+rename to tests/melody_trueform_test.js
+index 6793c84..4557c0c 100644
+--- a/melody_trueform_test.js
++++ b/tests/melody_trueform_test.js
+@@ -7,7 +7,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const dir = __dirname;
++const dir = path.join(__dirname, ".."); // repo root (tests live in tests/)
+ const html = fs.readFileSync(path.join(dir, "editor.html"), "utf8");
+ const py = fs.readFileSync(path.join(dir, "crumbs_hud.py"), "utf8");
+ 
+diff --git a/nav_client_test.js b/tests/nav_client_test.js
+similarity index 98%
+rename from nav_client_test.js
+rename to tests/nav_client_test.js
+index 7d4829c..a98c0c5 100644
+--- a/nav_client_test.js
++++ b/tests/nav_client_test.js
+@@ -7,7 +7,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ function extractBlock(startMarker) {
+   const start = html.indexOf(startMarker);
+diff --git a/panel_system_test.js b/tests/panel_system_test.js
+similarity index 98%
+rename from panel_system_test.js
+rename to tests/panel_system_test.js
+index a549d7d..acfdaca 100644
+--- a/panel_system_test.js
++++ b/tests/panel_system_test.js
+@@ -8,7 +8,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ let PASS = 0, FAIL = 0;
+ function check(name, cond, detail) {
+diff --git a/panelvis_test.js b/tests/panelvis_test.js
+similarity index 98%
+rename from panelvis_test.js
+rename to tests/panelvis_test.js
+index a62fb6d..536ea50 100644
+--- a/panelvis_test.js
++++ b/tests/panelvis_test.js
+@@ -11,7 +11,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ function extract(name) {
+   let start = html.indexOf("function " + name + "(");
+diff --git a/patrol_pause_test.js b/tests/patrol_pause_test.js
+similarity index 98%
+rename from patrol_pause_test.js
+rename to tests/patrol_pause_test.js
+index dd84e7a..58c5c99 100644
+--- a/patrol_pause_test.js
++++ b/tests/patrol_pause_test.js
+@@ -7,7 +7,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ function extract(name) {
+   const start = html.indexOf("function " + name + "(");
+diff --git a/phase3b_matrix.sh b/tests/phase3b_matrix.sh
+similarity index 100%
+rename from phase3b_matrix.sh
+rename to tests/phase3b_matrix.sh
+diff --git a/portal_client_test.js b/tests/portal_client_test.js
+similarity index 98%
+rename from portal_client_test.js
+rename to tests/portal_client_test.js
+index bfc54e9..38eba0f 100644
+--- a/portal_client_test.js
++++ b/tests/portal_client_test.js
+@@ -7,7 +7,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ function extract(name) {
+   const start = html.indexOf("function " + name + "(");
+diff --git a/portal_test.py b/tests/portal_test.py
+similarity index 98%
+rename from portal_test.py
+rename to tests/portal_test.py
+index 7cc20b1..51c926f 100644
+--- a/portal_test.py
++++ b/tests/portal_test.py
+@@ -10,7 +10,7 @@ import os
+ import sys
+ import tempfile
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
+ sys.path.insert(0, HERE)
+ 
+ import crumbs_hud as h
+diff --git a/recovery_smoke_test.py b/tests/recovery_smoke_test.py
+similarity index 94%
+rename from recovery_smoke_test.py
+rename to tests/recovery_smoke_test.py
+index fe99b9e..ae65c5e 100644
+--- a/recovery_smoke_test.py
++++ b/tests/recovery_smoke_test.py
+@@ -2,7 +2,7 @@
+ """Phase 1 recovery-core smoke test (v1.1 — hardened).
+ 
+ Run:
+-    python3 recovery_smoke_test.py
++    python3 tests/recovery_smoke_test.py
+ 
+ Covers:
+     - checkpoint -> interruption -> restart -> verified recovery
+@@ -12,9 +12,14 @@ Covers:
+     - total corruption: all slots bad -> integrity failure, nothing returned
+ """
+ import json
++import os
++import sys
+ import tempfile
+ from pathlib import Path
+ 
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
++sys.path.insert(0, HERE)
++
+ from crumbs_recovery import CheckpointStore, RecoverySupervisor, KEEP_CHECKPOINTS
+ 
+ 
+diff --git a/scale_client_test.js b/tests/scale_client_test.js
+similarity index 97%
+rename from scale_client_test.js
+rename to tests/scale_client_test.js
+index 8b8f813..9bf71d0 100644
+--- a/scale_client_test.js
++++ b/tests/scale_client_test.js
+@@ -7,7 +7,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ function extract(name) {
+   const start = html.indexOf("function " + name + "(");
+diff --git a/scale_hardening_test.py b/tests/scale_hardening_test.py
+similarity index 98%
+rename from scale_hardening_test.py
+rename to tests/scale_hardening_test.py
+index c7bd282..61232ec 100644
+--- a/scale_hardening_test.py
++++ b/tests/scale_hardening_test.py
+@@ -21,7 +21,7 @@ import sys
+ import tempfile
+ import time
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
+ sys.path.insert(0, HERE)
+ 
+ import crumbs_hud as h
+diff --git a/scale_test.py b/tests/scale_test.py
+similarity index 97%
+rename from scale_test.py
+rename to tests/scale_test.py
+index 6e6bfc4..da06b05 100644
+--- a/scale_test.py
++++ b/tests/scale_test.py
+@@ -11,7 +11,7 @@ import sys
+ import tempfile
+ import time
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
+ sys.path.insert(0, HERE)
+ 
+ import crumbs_hud as h
+diff --git a/semantic_client_test.js b/tests/semantic_client_test.js
+similarity index 97%
+rename from semantic_client_test.js
+rename to tests/semantic_client_test.js
+index 0a41bc2..d16fd23 100644
+--- a/semantic_client_test.js
++++ b/tests/semantic_client_test.js
+@@ -11,7 +11,7 @@ const fs = require("fs");
+ const path = require("path");
+ const { execFileSync } = require("child_process");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ // the whole pure block: from the v5.46 engine banner to the ghost overlay
+ // banner. No DOM in here by construction.
+@@ -40,7 +40,7 @@ const tags = (w, h, fill) =>
+ function pyBatch(jobs) {
+   const script = `
+ import sys, json
+-sys.path.insert(0, ${JSON.stringify(__dirname)})
++sys.path.insert(0, ${JSON.stringify(path.join(__dirname, ".."))})
+ import crumbs_core as c
+ jobs = json.load(sys.stdin)
+ out = {}
+diff --git a/semantic_test.py b/tests/semantic_test.py
+similarity index 99%
+rename from semantic_test.py
+rename to tests/semantic_test.py
+index 3a2d340..1e5c0a0 100644
+--- a/semantic_test.py
++++ b/tests/semantic_test.py
+@@ -11,7 +11,7 @@ import os
+ import sys
+ import tempfile
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (tests live in tests/)
+ sys.path.insert(0, HERE)
+ 
+ import crumbs_core as core
+diff --git a/sheet_dismiss_test.js b/tests/sheet_dismiss_test.js
+similarity index 97%
+rename from sheet_dismiss_test.js
+rename to tests/sheet_dismiss_test.js
+index 0709638..6b102c9 100644
+--- a/sheet_dismiss_test.js
++++ b/tests/sheet_dismiss_test.js
+@@ -9,7 +9,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ let PASS = 0, FAIL = 0;
+ function check(name, cond, detail) {
+diff --git a/touch_arbitration_test.js b/tests/touch_arbitration_test.js
+similarity index 98%
+rename from touch_arbitration_test.js
+rename to tests/touch_arbitration_test.js
+index 2df0a6b..06212c5 100644
+--- a/touch_arbitration_test.js
++++ b/tests/touch_arbitration_test.js
+@@ -8,7 +8,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ function extract(name) {
+   const start = html.indexOf("function " + name + "(");
+diff --git a/touch_tools_test.js b/tests/touch_tools_test.js
+similarity index 98%
+rename from touch_tools_test.js
+rename to tests/touch_tools_test.js
+index 8e77d8f..27147e7 100644
+--- a/touch_tools_test.js
++++ b/tests/touch_tools_test.js
+@@ -8,7 +8,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ function extract(name) {
+   const start = html.indexOf("function " + name + "(");
+diff --git a/zoom_invariant_test.js b/tests/zoom_invariant_test.js
+similarity index 99%
+rename from zoom_invariant_test.js
+rename to tests/zoom_invariant_test.js
+index a4aa8fa..9ffef00 100644
+--- a/zoom_invariant_test.js
++++ b/tests/zoom_invariant_test.js
+@@ -20,7 +20,7 @@
+ const fs = require("fs");
+ const path = require("path");
+ 
+-const html = fs.readFileSync(path.join(__dirname, "editor.html"), "utf8");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
+ 
+ function extract(name) {
+   let start = html.indexOf("function " + name + "(");
+diff --git a/melody_keyfinder.py b/tools/melody_keyfinder.py
+similarity index 97%
+rename from melody_keyfinder.py
+rename to tools/melody_keyfinder.py
+index db2c7a9..f85b629 100644
+--- a/melody_keyfinder.py
++++ b/tools/melody_keyfinder.py
+@@ -34,7 +34,7 @@ SEARCH_PATHS = [
+ 
+ if os.name == "nt":  # Windows (Harley): same idea, local paths.
+     _windir = os.path.expanduser("~")
+-    _repo_dir = os.path.dirname(os.path.abspath(__file__))
++    _repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root (keyfinder lives in tools/)
+     SEARCH_PATHS = [
+         # The owner keeps the credential in an extensionless file inside the
+         # active Desktop checkout. Search contents, not the filename.
+diff --git a/tools/repo_guard.py b/tools/repo_guard.py
+index f8b8018..02c65b0 100644
+--- a/tools/repo_guard.py
++++ b/tools/repo_guard.py
+@@ -63,7 +63,7 @@ def inspect(root: Path = ROOT) -> list[str]:
+     errors: list[str] = []
+     py_path = root / "crumbs_hud.py"
+     html_path = root / "editor.html"
+-    changelog_path = root / "CHANGELOG.md"
++    changelog_path = root / "docs" / "CHANGELOG.md"
+     try:
+         py = py_path.read_text(encoding="utf-8")
+         html = html_path.read_text(encoding="utf-8")
+@@ -150,7 +150,7 @@ def create_release(root: Path, notes: str, bump: str = "patch") -> str:
+     if not notes or not notes.strip():
+         raise ValueError("release notes are required for a version bump")
+     py_path = root / "crumbs_hud.py"
+-    changelog_path = root / "CHANGELOG.md"
++    changelog_path = root / "docs" / "CHANGELOG.md"
+     py = py_path.read_text(encoding="utf-8")
+     changelog = changelog_path.read_text(encoding="utf-8")
+     app_match = re.search(r'(?m)^APP_VERSION\s*=\s*["\'](\d+)\.(\d+)\.(\d+)["\']', py)
+diff --git a/vaults_editor.py b/tools/vaults_editor.py
+similarity index 100%
+rename from vaults_editor.py
+rename to tools/vaults_editor.py

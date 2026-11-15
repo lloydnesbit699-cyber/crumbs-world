@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Three modes + teleport spots — the merged feel</title>
+<style>
+  html, body { margin:0; padding:0; background:#0b0b10; color:#eee;
+    font-family: system-ui, sans-serif; -webkit-user-select:none; user-select:none; }
+  #wrap { max-width: 760px; margin: 0 auto; padding: 10px; }
+  h1 { font-size: 17px; margin: 4px 0 2px; color:#ffd75f; }
+  p.sub { font-size: 13px; color:#aaa; margin: 0 0 8px; line-height:1.45; }
+  #stage { position: relative; width: 100%; height: 58vh; min-height: 300px;
+    background:#123; border:1px solid #2a2a38; border-radius: 12px; overflow:hidden; }
+  canvas { display:block; width:100%; height:100%; }
+  #badge { position:absolute; top:10px; left:10px; padding:6px 10px; border-radius:999px;
+    font-size:13px; font-weight:700; background:rgba(20,20,28,.85); color:#8f8;
+    border:1px solid #3a3a48; }
+  #badge.clamped { color:#ffb3b3; border-color:#a33; }
+  #mode { position:absolute; top:10px; right:10px; padding:6px 10px; border-radius:999px;
+    font-size:13px; font-weight:700; background:rgba(20,20,28,.85); color:#cbe;
+    border:1px solid #3a3a48; }
+  #readout { margin-top:8px; font-size:14px; line-height:1.6; background:#14141c;
+    border:1px solid #2a2a38; border-radius:10px; padding:8px 12px; }
+  #readout b { color:#ffd75f; }
+  .row { display:flex; align-items:center; gap:10px; margin-top:10px; flex-wrap:wrap; }
+  .row label { font-size:13px; color:#bbb; min-width:118px; }
+  input[type=range] { flex:1; min-width:140px; height:32px; }
+  .seg { display:flex; gap:6px; flex-wrap:wrap; }
+  .seg button, .mvbtn, .spotbtn { background:#1d1d28; color:#ddd; border:1px solid #3a3a48;
+    border-radius:9px; padding:10px 12px; font-size:14px; cursor:pointer; }
+  .seg button.on { border-color:#ffd75f; color:#ffd75f; font-weight:700; }
+  .seg button.big { font-size:15px; font-weight:700; padding:12px 14px; }
+  #spots { display:flex; gap:6px; flex-wrap:wrap; }
+  .spotbtn { border-color:#7a5fd0; }
+  .spotbtn .x { color:#f99; margin-left:8px; font-weight:700; }
+  #pad { display:grid; grid-template-columns:52px 52px 52px; gap:6px;
+    justify-content:center; margin-top:12px; }
+  .mvbtn { height:52px; font-size:19px; }
+  .note { font-size:12.5px; color:#999; line-height:1.5; margin-top:10px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <h1>Ground · Survey · World — and teleport spots</h1>
+  <p class="sub">One unbroken column of air, three named altitudes, on your
+  reference world: <b>500×500, 2-tile hero, region render</b>. Set teleport
+  spots where you stand; flying to one is never a cut — you <b>rise</b> to
+  survey height, <b>cross</b> the world, and <b>fall</b> onto the spot.</p>
+
+  <div id="stage">
+    <canvas id="cv"></canvas>
+    <div id="badge">region render</div>
+    <div id="mode">SURVEY</div>
+  </div>
+
+  <div id="readout"></div>
+
+  <div class="row">
+    <label>Modes</label>
+    <div class="seg">
+      <button class="big" id="mGround">⛏ GROUND</button>
+      <button class="big" id="mSurvey">🗺 SURVEY</button>
+      <button class="big" id="mWorld">🌍 WORLD</button>
+    </div>
+  </div>
+
+  <div class="row">
+    <label>Teleport spots</label>
+    <button class="spotbtn" id="setSpot">＋ Set spot here</button>
+    <div id="spots"></div>
+  </div>
+
+  <div class="row">
+    <label>N (heights): <span id="nval">64</span></label>
+    <input id="nslider" type="range" min="4" max="120" step="1" value="64">
+  </div>
+  <div class="row">
+    <label>Map size</label>
+    <div class="seg">
+      <button id="map64">64 × 64 (cap 64px)</button>
+      <button id="map500" class="on">500 × 500 (cap 8px)</button>
+    </div>
+  </div>
+  <div class="row">
+    <label>Hero size</label>
+    <div class="seg">
+      <button id="hero1">1 tile</button>
+      <button id="hero2" class="on">2 tiles</button>
+    </div>
+  </div>
+  <div class="row">
+    <label>Canvas cap</label>
+    <div class="seg">
+      <button id="capon">ON — today’s game</button>
+      <button id="capoff" class="on">OFF — region render (merged)</button>
+    </div>
+  </div>
+
+  <div id="pad">
+    <span></span><button class="mvbtn" id="up">▲</button><span></span>
+    <button class="mvbtn" id="left">◀</button><button class="mvbtn" id="down">▼</button><button class="mvbtn" id="right">▶</button>
+  </div>
+
+  <p class="note">Try the full loop: press WORLD and take in the whole map,
+  walk somewhere worth remembering, press “Set spot here”, wander off,
+  press GROUND — then tap your spot and ride the rise, the crossing, and
+  the fall back. Any input (pad, slider, mode) cancels a flight mid-air.
+  The ✕ on a spot chip removes it. On WORLD the base map is drawn from a
+  baked overview (the real game’s world view does the same job as its
+  minimap render); detail modes redraw live from map data, lens-style.</p>
+</div>
+
+<script>
+"use strict";
+const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+const stage = document.getElementById("stage");
+let W = 500, H = 500, tiles = null, objects = [];
+let hero = { x: 250, y: 250 }, heroTiles = 2;
+let hfx = 250, hfy = 250;
+let N = 64, targetN = 64, capOn = false;
+let mel = { x: 252, y: 248 };
+let spots = [], spotSeq = 0;
+let worldCv = null, worldScale = 1;
+let glide = null;   // { from, to, start, dur, kind } — a timed zoom flight
+let flight = null;  // { phase, spot, fromX, fromY, start, dur } — a teleport
+
+const GROUND_N = 6;
+function surveyN() { return W > 100 ? 64 : 32; }
+function worldN() { return Math.ceil(H / heroTiles); }
+
+function genWorld() {
+  tiles = new Uint8Array(W * H);
+  objects = [];
+  const seeds = Math.floor(W * H / 90);
+  for (let s = 0; s < seeds; s++) {
+    let x = 2 + Math.floor(Math.random() * (W - 4));
+    let y = 2 + Math.floor(Math.random() * (H - 4));
+    const steps = 30 + Math.floor(Math.random() * 90);
+    for (let i = 0; i < steps; i++) {
+      if (x > 1 && y > 1 && x < W - 2 && y < H - 2) tiles[y * W + x] = 2;
+      x += Math.floor(Math.random() * 3) - 1;
+      y += Math.floor(Math.random() * 3) - 1;
+    }
+  }
+  for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+    if (tiles[y * W + x] === 2) {
+      const n = tiles[(y-1)*W+x] + tiles[y*W+x-1] + tiles[y*W+x+1] + tiles[(y+1)*W+x];
+      if (n < 8) tiles[y * W + x] = 1;
+      else if (Math.random() < 0.12) tiles[y * W + x] = 3;
+    }
+  }
+  const nObj = Math.floor(W * H / 160);
+  for (let i = 0; i < nObj; i++) {
+    const x = Math.floor(Math.random() * W), y = Math.floor(Math.random() * H);
+    if (tiles[y * W + x] === 2)
+      objects.push({ x, y, size: [1, 1.5, 2, 3][Math.floor(Math.random() * 4)] });
+  }
+  // spawn the hero on grass near the middle, not in the sea
+  hero = { x: Math.floor(W / 2), y: Math.floor(H / 2) };
+  outer:
+  for (let r = 0; r < Math.min(W, H) / 2; r += 2)
+    for (let a = 0; a < 6.3; a += 0.35) {
+      const x = Math.floor(W / 2 + Math.cos(a) * r), y = Math.floor(H / 2 + Math.sin(a) * r);
+      if (x > 0 && y > 0 && x < W && y < H && tiles[y * W + x] === 2) { hero = { x, y }; break outer; }
+    }
+  hfx = hero.x; hfy = hero.y;
+  mel = { x: hero.x + 2, y: hero.y - 2 };
+  bakeWorld();
+}
+const COLORS = ["#1d5f9e", "#e8cf6a", "#3f9e4d", "#777"];
+function bakeWorld() {
+  worldScale = Math.max(1, Math.floor(1024 / Math.max(W, H)));
+  worldCv = document.createElement("canvas");
+  worldCv.width = W * worldScale; worldCv.height = H * worldScale;
+  const c = worldCv.getContext("2d"), s = worldScale;
+  c.fillStyle = COLORS[0]; c.fillRect(0, 0, worldCv.width, worldCv.height);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const t = tiles[y * W + x]; if (!t) continue;
+    c.fillStyle = COLORS[t]; c.fillRect(x * s, y * s, s, s);
+  }
+  c.fillStyle = "#2b7a3d";
+  for (const o of objects) c.fillRect(o.x * s - s * .2, o.y * s - s * .2, s * .9, s * .9);
+}
+function maxTilePx() { return Math.max(1, Math.min(64, Math.floor(4096 / Math.max(W, H, 1)))); }
+function modeName() {
+  if (flight) return flight.phase === "fall" ? "ARRIVING" : "IN TRANSIT";
+  if (N >= worldN() * .92) return "WORLD";
+  if (N <= GROUND_N * 1.7) return "GROUND";
+  if (N <= surveyN() * 1.45) return "SURVEY";
+  return "—";
+}
+
+function frame() {
+  const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  const cw = stage.clientWidth, ch = stage.clientHeight;
+  if (cv.width !== Math.round(cw * dpr) || cv.height !== Math.round(ch * dpr)) {
+    cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+
+  const cap = maxTilePx();
+  const want = (ch / N) / heroTiles;
+  let tilePx = capOn ? Math.min(want, cap) : want;
+  tilePx = Math.max(.5, tilePx);
+  const clamped = capOn && want > cap;
+  const nEff = ch / (tilePx * heroTiles);
+
+  const viewW = cw / tilePx, viewH = ch / tilePx;
+  let ox = hfx + 0.5 - viewW / 2, oy = hfy + 0.5 - viewH / 2;
+  ox = viewW >= W ? (W - viewW) / 2 : Math.max(-2, Math.min(W - viewW + 2, ox));
+  oy = viewH >= H ? (H - viewH) / 2 : Math.max(-2, Math.min(H - viewH + 2, oy));
+
+  ctx.fillStyle = COLORS[0]; ctx.fillRect(0, 0, cw, ch);
+  if (viewW > 220) {
+    // overview path: draw the baked world bitmap through the same transform
+    const s = worldScale;
+    const sx = Math.max(0, ox * s), sy = Math.max(0, oy * s);
+    const sw = Math.min(W * s - sx, viewW * s), sh = Math.min(H * s - sy, viewH * s);
+    const dx = (sx / s - ox) * tilePx, dy = (sy / s - oy) * tilePx;
+    ctx.drawImage(worldCv, sx, sy, sw, sh, dx, dy, (sw / s) * tilePx, (sh / s) * tilePx);
+  } else {
+    const x0 = Math.max(0, Math.floor(ox)), y0 = Math.max(0, Math.floor(oy));
+    const x1 = Math.min(W - 1, Math.ceil(ox + viewW)), y1 = Math.min(H - 1, Math.ceil(oy + viewH));
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const t = tiles[y * W + x]; if (!t) continue;
+      ctx.fillStyle = COLORS[t];
+      ctx.fillRect(Math.round((x - ox) * tilePx), Math.round((y - oy) * tilePx),
+                   Math.ceil(tilePx), Math.ceil(tilePx));
+    }
+    for (const o of objects) {
+      if (o.x < x0 || o.y < y0 || o.x > x1 || o.y > y1) continue;
+      const sz = tilePx * o.size, px = (o.x - ox) * tilePx, py = (o.y - oy) * tilePx;
+      ctx.fillStyle = "rgba(0,0,0,.3)";
+      ctx.beginPath(); ctx.ellipse(px + tilePx / 2, py + tilePx * .88, sz * .34, sz * .13, 0, 0, 7); ctx.fill();
+      ctx.fillStyle = "#2b7a3d";
+      ctx.beginPath(); ctx.arc(px + tilePx / 2, py + tilePx - sz * .55, sz * .42, 0, 7); ctx.fill();
+      ctx.fillStyle = "#6b4a2b"; ctx.fillRect(px + tilePx / 2 - sz * .05, py + tilePx - sz * .3, sz * .1, sz * .3);
+    }
+  }
+  // teleport spots — visible at every altitude
+  for (const sp of spots) {
+    const px = (sp.x - ox) * tilePx + tilePx / 2, py = (sp.y - oy) * tilePx + tilePx / 2;
+    if (px < -30 || py < -30 || px > cw + 30 || py > ch + 30) continue;
+    const r = Math.max(4, tilePx * .8);
+    ctx.strokeStyle = "#ffd75f"; ctx.lineWidth = Math.max(1.5, tilePx / 10);
+    ctx.beginPath(); ctx.arc(px, py, r, 0, 7); ctx.stroke();
+    ctx.fillStyle = "#ffd75f";
+    ctx.beginPath(); ctx.moveTo(px, py - r * .55); ctx.lineTo(px + r * .55, py);
+    ctx.lineTo(px, py + r * .55); ctx.lineTo(px - r * .55, py); ctx.closePath(); ctx.fill();
+    if (tilePx >= 9) {
+      ctx.fillStyle = "#ffe9a8"; ctx.font = "bold " + Math.max(10, tilePx * .5) + "px sans-serif";
+      ctx.textAlign = "center"; ctx.fillText(sp.name, px, py - r - 4);
+    }
+  }
+  function person(x, y, tilesTall, body, isMel) {
+    const h = tilePx * tilesTall, w = h * .55;
+    const px = (x - ox) * tilePx + tilePx / 2, py = (y - oy) * tilePx + tilePx;
+    ctx.fillStyle = body; ctx.fillRect(px - w / 2, py - h * .72, w, h * .72);
+    ctx.fillStyle = "#f2c894"; ctx.beginPath(); ctx.arc(px, py - h * .85, h * .16, 0, 7); ctx.fill();
+    if (isMel) {
+      ctx.strokeStyle = "rgba(190,120,255,.95)"; ctx.lineWidth = Math.max(1.5, tilePx / 8);
+      ctx.beginPath(); ctx.arc(px, py - h / 2, h * .52, 0, 7); ctx.stroke();
+      if (tilePx >= 9) {
+        ctx.fillStyle = "#e3c6ff"; ctx.font = "bold " + Math.max(9, h * .22) + "px sans-serif";
+        ctx.textAlign = "center"; ctx.fillText("Melody", px, py - h - 4);
+      }
+    }
+  }
+  person(mel.x, mel.y, 1, "#7a4fd0", true);
+  person(hfx, hfy, heroTiles, "#ffd75f", false);
+
+  const badge = document.getElementById("badge");
+  badge.textContent = clamped ? "CLAMPED — canvas cap" : (capOn ? "within cap" : "region render");
+  badge.classList.toggle("clamped", clamped);
+  document.getElementById("mode").textContent = modeName();
+  document.getElementById("readout").innerHTML =
+    "formula wants tilePx <b>" + want.toFixed(1) + "</b> · cap allows <b>" + cap +
+    "</b> · you get tilePx <b>" + tilePx.toFixed(1) + "</b><br>" +
+    "you asked for <b>" + Math.round(targetN) + "</b> character-heights · you see <b>" + nEff.toFixed(1) +
+    "</b> · hero fills <b>" + Math.max(1, Math.round(100 / nEff)) + "%</b> of the screen height" +
+    " · spots: <b>" + spots.length + "</b>";
+}
+
+// ---------- flights ----------
+function goN(v) {
+  targetN = v;
+  const sl = document.getElementById("nslider");
+  if (v > +sl.max) sl.max = v;
+  sl.value = v; document.getElementById("nval").textContent = Math.round(v);
+}
+function flyTo(v, kind) {
+  goN(v);
+  const from = Math.log(N), to = Math.log(v);
+  const full = Math.log(120 / 4);
+  const frac = Math.min(1, Math.abs(to - from) / full);
+  const base = kind === "dive" ? 6000 : 7000;
+  glide = { from, to, start: performance.now(), dur: Math.max(1100, base * frac), kind };
+}
+function cancelAll() { glide = null; flight = null; }
+function teleport(sp) {
+  cancelAll();
+  flight = { phase: "rise", spot: sp };
+  flyTo(surveyN(), "rise");
+}
+function renderSpots() {
+  const box = document.getElementById("spots");
+  box.innerHTML = "";
+  for (const sp of spots) {
+    const b = document.createElement("button");
+    b.className = "spotbtn"; b.textContent = "📍 " + sp.name;
+    const x = document.createElement("span");
+    x.className = "x"; x.textContent = "✕"; x.title = "Remove spot";
+    x.onclick = e => { e.stopPropagation(); spots = spots.filter(s => s !== sp); renderSpots(); frame(); };
+    b.appendChild(x);
+    b.onclick = () => teleport(sp);
+    box.appendChild(b);
+  }
+}
+document.getElementById("setSpot").onclick = () => {
+  spotSeq++;
+  spots.push({ x: hero.x, y: hero.y, name: "Spot " + spotSeq });
+  renderSpots(); frame();
+};
+document.getElementById("mGround").onclick = () => { flight = null; flyTo(GROUND_N, "dive"); };
+document.getElementById("mSurvey").onclick = () => { flight = null; flyTo(surveyN(), N < surveyN() ? "rise" : "dive"); };
+document.getElementById("mWorld").onclick = () => { flight = null; flyTo(worldN(), "rise"); };
+
+function seg(ids, fn) {
+  ids.forEach(id => document.getElementById(id).onclick = () => {
+    ids.forEach(i => document.getElementById(i).classList.remove("on"));
+    document.getElementById(id).classList.add("on"); fn(id); frame();
+  });
+}
+seg(["map64", "map500"], id => { W = H = id === "map64" ? 64 : 500; cancelAll(); genWorld(); });
+seg(["hero1", "hero2"], id => { heroTiles = id === "hero1" ? 1 : 2; });
+seg(["capon", "capoff"], id => { capOn = id === "capon"; });
+document.getElementById("nslider").oninput = e => {
+  cancelAll();
+  targetN = +e.target.value; document.getElementById("nval").textContent = targetN;
+};
+function move(dx, dy) {
+  cancelAll();
+  hero.x = Math.max(0, Math.min(W - 1, hero.x + dx));
+  hero.y = Math.max(0, Math.min(H - 1, hero.y + dy));
+  frame();
+}
+document.getElementById("up").onclick = () => move(0, -1);
+document.getElementById("down").onclick = () => move(0, 1);
+document.getElementById("left").onclick = () => move(-1, 0);
+document.getElementById("right").onclick = () => move(1, 0);
+document.addEventListener("keydown", e => {
+  if (e.key === "ArrowUp" || e.key === "w") move(0, -1);
+  else if (e.key === "ArrowDown" || e.key === "s") move(0, 1);
+  else if (e.key === "ArrowLeft" || e.key === "a") move(-1, 0);
+  else if (e.key === "ArrowRight" || e.key === "d") move(1, 0);
+  else return;
+  e.preventDefault();
+});
+
+function loop() {
+  const now = performance.now();
+  if (glide) {
+    const p = Math.min(1, (now - glide.start) / glide.dur);
+    const e = glide.kind === "dive" ? Math.pow(p, 1.6) : 1 - Math.pow(1 - p, 1.6);
+    N = Math.exp(glide.from + (glide.to - glide.from) * e);
+    if (p >= 1) { N = targetN; glide = null; }
+    frame();
+  } else if (!flight) {
+    const ln = Math.log(N), lt = Math.log(targetN);
+    if (Math.abs(lt - ln) > 0.0015) { N = Math.exp(ln + (lt - ln) * 0.055); frame(); }
+  }
+  // teleport sequencing: rise -> cross -> fall
+  if (flight && flight.phase === "rise" && !glide) {
+    const sp = flight.spot;
+    const dist = Math.hypot(sp.x - hfx, sp.y - hfy);
+    flight = { phase: "move", spot: sp, fromX: hfx, fromY: hfy,
+               start: now, dur: Math.max(1300, Math.min(4800, dist * 16)) };
+  } else if (flight && flight.phase === "move") {
+    const p = Math.min(1, (now - flight.start) / flight.dur);
+    const e = p * p * (3 - 2 * p);
+    hfx = flight.fromX + (flight.spot.x - flight.fromX) * e;
+    hfy = flight.fromY + (flight.spot.y - flight.fromY) * e;
+    if (p >= 1) {
+      hero.x = flight.spot.x; hero.y = flight.spot.y;
+      flight.phase = "fall";
+      flyTo(GROUND_N, "dive");
+    }
+    frame();
+  } else if (flight && flight.phase === "fall" && !glide) {
+    flight = null; frame();
+  }
+  if (Math.abs(hero.x - hfx) > 0.002 || Math.abs(hero.y - hfy) > 0.002) {
+    if (!flight || flight.phase !== "move") {
+      hfx += (hero.x - hfx) * 0.18; hfy += (hero.y - hfy) * 0.18; frame();
+    }
+  }
+  requestAnimationFrame(loop);
+}
+window.addEventListener("resize", frame);
+genWorld(); renderSpots(); frame(); requestAnimationFrame(loop);
+</script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+# kill-crumbs.ps1 — stops every running Crumbs World server process.
+# Run from anywhere:  powershell -ExecutionPolicy Bypass -File kill-crumbs.ps1
+# Or from the game folder:  .\kill-crumbs.ps1
+$procs = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' AND CommandLine LIKE '%crumbs_hud.py%'" -ErrorAction SilentlyContinue)
+if ($procs.Count -eq 0) {
+    Write-Host "No Crumbs World server process found. Nothing to do."
+    exit 0
+}
+foreach ($p in $procs) {
+    Write-Host ("Stopping crumbs_hud.py (PID " + $p.ProcessId + ")...")
+    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+}
+Write-Host ("Done. Stopped " + $procs.Count + " process(es).")

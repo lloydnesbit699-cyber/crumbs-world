@@ -1,0 +1,1123 @@
+diff --git a/crumbs_hud.py b/crumbs_hud.py
+index b985f53..f24ab87 100644
+--- a/crumbs_hud.py
++++ b/crumbs_hud.py
+@@ -7285,11 +7285,21 @@ def _import_bundle(raw, want_name):
+             try:
+                 with open(tmp, "x", encoding="utf-8") as f:
+                     json.dump(data, f)
+-                os.replace(tmp, target)
++                # Hard-link creation is atomic and fails if another process
++                # created the destination after the collision check. Unlike
++                # os.replace(), it can never overwrite that file.
++                os.link(tmp, target)
+                 wrote.append(out)
+             finally:
+                 if os.path.exists(tmp):
+                     os.unlink(tmp)
++    except FileExistsError:
++        for out in wrote:
++            try:
++                os.unlink(_vpath(out))
++            except OSError:
++                pass
++        return False, "an import with that name already exists; retry"
+     except Exception as e:
+         for out in wrote:
+             try:
+diff --git a/editor.html b/editor.html
+index 35126a8..4aad439 100644
+--- a/editor.html
++++ b/editor.html
+@@ -275,6 +275,8 @@ window.CRUMBS_TESTER_SHELL = ("%%TESTER_SHELL%%" === "1");
+      identically at every zoom level, no browser scroll quirks */
+   #stage { position: fixed; top: 48px; left: 0; right: 0; bottom: 0; overflow: hidden;
+            background: #0a0a0a; touch-action: none; }
++  body.play-follow #grid { transition: transform 120ms linear; }
++  @media (prefers-reduced-motion: reduce) { body.play-follow #grid { transition: none; } }
+   /* v5.61 Stage 4: shell-frame trim — /classic?shellframe=1 is the tester
+      shell's Canvas Home view. Hides workshop chrome so the map fills the
+      viewport; pan/zoom/edit internals are untouched. Additive only: the
+@@ -819,6 +821,30 @@ window.CRUMBS_TESTER_SHELL = ("%%TESTER_SHELL%%" === "1");
+                     color: #ffd75f; }
+   #minimap-toggle.static { color: #888; }
+ 
++  /* v6.1: bounded world lens. It is a read-only overlay; only its frame
++     controls receive pointer input, so map gestures still reach the canvas. */
++  #world-lens { position: fixed; z-index: 40; top: 12px; right: 72px;
++    width: min(300px, calc(100vw - 20px)); height: 220px; background: rgba(15,16,22,.96);
++    border: 1px solid #777; border-radius: 12px; overflow: hidden;
++    box-shadow: 0 4px 20px rgba(0,0,0,.55); color: #eee; pointer-events: none; }
++  #world-lens[hidden] { display: none; }
++  #world-lens-head { display: flex; align-items: center; gap: 6px; height: 32px;
++    padding: 0 8px; cursor: move; touch-action: none; user-select: none;
++    border-bottom: 1px solid #444; color: #ffd75f; font-size: 12px; pointer-events: auto; }
++  #world-lens-head strong { flex: 1; }
++  #world-lens-head button { min-width: 34px; height: 28px; padding: 0 8px;
++    border-radius: 7px; background: #292a32; color: #fff; }
++  #world-lens-cv { display: block; width: 100%; height: calc(100% - 34px);
++    background: #101116; image-rendering: pixelated; pointer-events: none; }
++  #world-lens-resize { position: absolute; right: 0; bottom: 0; width: 22px; height: 22px;
++    pointer-events: auto; cursor: nwse-resize; touch-action: none;
++    background: linear-gradient(135deg, transparent 45%, #aaa 46%, #aaa 51%, transparent 52%,
++      transparent 64%, #aaa 65%, #aaa 70%, transparent 71%); }
++  @media (max-width: 600px) {
++    #world-lens { width: min(300px, calc(100vw - 20px)); }
++  }
++  body.clean #world-lens, body.panels-hidden #world-lens { display: none !important; }
++
+   /* v5.45: the brush bar — phone-first painting keeps exactly 4 tools
+      visible: Stamp (hero), Paint, Erase, and ••• More. Long-press ••• for
+      fill / eyedropper / line / rectangle / scatter. 56px fat-finger
+@@ -3574,11 +3600,16 @@ window.CRUMBS_TESTER_SHELL = ("%%TESTER_SHELL%%" === "1");
+   border:none;border-radius:999px;padding:12px 18px;font-size:14px;font-weight:700;cursor:pointer;
+   box-shadow:0 6px 20px rgba(77,163,255,.4);}
+ #nwc-palette-fab[hidden]{display:none;}
+-/* v5.67 stage 3: legacy controls replaced by the new surface. Kept in the DOM
+-   (Stage 2 drives them via .click()) — hidden only, fully reversible. */
++/* Legacy layer/tool controls stay wired as the source of truth, but the trays
++   show the compact grids; contextual controls move into the shared palette. */
+ #paint-strip,#strip-search-row,#subcat-row,#collide-palette,
+ #btn-select,#btn-eraser,#btn-height,#btn-portal,#btn-patrol,
+ #btn-traits,#btn-link,#btn-clear{display:none!important;}
++#tray-left > #layer-seg,#tray-left > #theme-row,#tray-left > .grp-label,
++#tray-left > #stamp-row,#tray-left > #scatter-row,#tray-left > #palette-probe,
++#tray-right > hr,#tray-right > #menu-rules,#tray-right > #menu-world,
++#tray-right > #menu-items,#tray-right > #menu-npcs{display:none!important;}
++#tray-right > #btn-patrol-done{display:none!important;}
+ /* v5.67.0: #btn-pan is NOT in the hide list on purpose — Lloyd's call:
+    the Move (pan) toggle lives in the zoom cluster where it always did,
+    visible for everyone, not only inside the new-console Pan cell. */
+@@ -3972,7 +4003,7 @@ window.CRUMBS_TESTER_SHELL = ("%%TESTER_SHELL%%" === "1");
+      Stage 2 wires live tiles/tools into it. -->
+ <div id="nwc-palette-dock">
+   <div id="nwc-palette" class="nwc-docked">
+-    <div id="nwc-palette-head"><span class="nwc-grip">⠿⠿</span><span id="nwc-palette-title">Palette</span><button id="nwc-palette-dockbtn" title="dock / float">⤢</button><button id="nwc-palette-hide" title="hide (Esc)">×</button></div>
++  <div id="nwc-palette-head"><span class="nwc-grip">⠿⠿</span><span id="nwc-palette-title">Palette</span><button id="nwc-palette-dockbtn" title="dock palette">⇲</button><button id="nwc-palette-hide" title="hide (Esc)">×</button></div>
+     <div id="nwc-palette-body"></div>
+     <div id="nwc-detail" hidden></div>
+   </div>
+@@ -4515,6 +4546,7 @@ window.CRUMBS_TESTER_SHELL = ("%%TESTER_SHELL%%" === "1");
+ 
+ <div id="zoom-cluster">
+   <button id="btn-grid" title="Toggle grid lines">&#x25A6;</button>
++  <button id="world-lens-toggle" title="Toggle world lens" aria-label="Toggle world lens">🔎</button>
+   <button id="zoom-out" title="Zoom out">&minus;</button>
+   <button id="zoom-in" title="Zoom in">+</button>
+   <button id="zoom-fit" title="Fit map to screen">Fit</button>
+@@ -4528,6 +4560,16 @@ window.CRUMBS_TESTER_SHELL = ("%%TESTER_SHELL%%" === "1");
+   <button id="minimap-toggle" title="Toggle live/static minimap" aria-label="Toggle live or static minimap">⏸</button>
+ </div>
+ 
++<aside id="world-lens" aria-label="World magnifier">
++  <div id="world-lens-head">
++    <strong>World lens</strong>
++    <span id="world-lens-level" aria-live="polite">20px tiles</span>
++    <button id="world-lens-close" type="button" title="Hide lens" aria-label="Hide world lens">×</button>
++  </div>
++  <canvas id="world-lens-cv"></canvas>
++  <div id="world-lens-resize" role="separator" aria-label="Resize world lens" tabindex="0"></div>
++</aside>
++
+ <!-- v5.45: the brush bar — exactly 4 tools visible. Stamp is the hero
+      (default); ••• opens the more-tools sheet (tap or long-press). -->
+ <div id="brush-bar" aria-label="Brush tools">
+@@ -4710,6 +4752,8 @@ if (WRITE_KEY && window.history && window.history.replaceState) {
+ const $ = id => document.getElementById(id);
+ const canvas = $("grid"), ctx = canvas.getContext("2d");
+ const stage = $("stage");
++let objectDrag = null;              // build-only drag of an existing placed object
++let objectDragFrame = 0;
+ 
+ let W = 25, H = 15;                 // map dims from server
+ let tiles = [], objects = [], coll = [];
+@@ -4777,14 +4821,18 @@ let tilePx = 32;
+ let manualZoom = false;   // v1.5: until the user zooms, tiles auto-fit the screen
+ function fitTiles() {
+   if (manualZoom || !W) return;
+-  const w = $("stage").clientWidth - 16;
+-  if (w > 0) tilePx = Math.max(8, Math.min(40, maxTilePx(), Math.floor(w / W)));
++  const stageEl = $("stage");
++  const w = stageEl.clientWidth - 16, h = stageEl.clientHeight - 16;
++  if (w > 0 && h > 0) {
++    const fit = Math.floor(Math.min(w / Math.max(W, 1), h / Math.max(H, 1)));
++    tilePx = Math.max(1, Math.min(40, maxTilePx(), fit));
++  }
+ }
+-// v5.41: canvas memory guard — the full-map backing canvas must stay ≤4096px
+-// per side (67MB), the largest dimension safe on every iOS Safari. On a
+-// 500×500 map that means 8px tiles max; smaller maps are unaffected.
++// v5.41: canvas memory guard — the full-map backing canvas stays ≤4096px
++// per side. Large maps can zoom down to one pixel per tile while this cap
++// still bounds the canvas; smaller maps can zoom in up to 64px per tile.
+ const MAX_CANVAS_DIM = 4096;
+-function maxTilePx() { return Math.max(8, Math.min(64, Math.floor(MAX_CANVAS_DIM / Math.max(W, H, 1)))); }
++function maxTilePx() { return Math.max(1, Math.min(64, Math.floor(MAX_CANVAS_DIM / Math.max(W, H, 1)))); }
+ window.addEventListener("resize", () => { fitTiles(); clampPan(); clampDpad(); render(); maybeHintPageZoomSoon(); });
+ // v2.2 camera: the canvas is absolutely positioned; layout() centers it in
+ // the stage and applies the pan offset. No scroll container is involved, so
+@@ -4899,7 +4947,7 @@ function initMinimap() {
+   });
+ }
+ function zoomAt(clientX, clientY, newPx) {
+-  newPx = Math.max(8, Math.min(maxTilePx(), newPx));
++  newPx = Math.max(1, Math.min(maxTilePx(), newPx));
+   if (newPx === tilePx || !W) return;
+   const r = stage.getBoundingClientRect();
+   const ax = clientX - r.left, ay = clientY - r.top;
+@@ -6668,8 +6716,254 @@ function renderBase() {
+ // v5.3: render diet — high-frequency paths (paint strokes, NPC movement,
+ // weather + animation ticks) coalesce into one render per animation frame
+ // instead of one render per event.
++const LENS_ENABLED = true; // v6.1: one-line kill switch; lens is read-only in v1.
++const LENS_MAX_COLS = 26, LENS_MAX_ROWS = 19; // caps redraw work after user resizing.
++const WORLD_LENS_PREF_KEY = "crumbs_world_lens";
++const worldLens = { on: LENS_ENABLED, px: 20, fx: 0, fy: 0, ready: false, lastKey: "", pointer: null };
++let lensWorldStamp = 0;
++function lensFocus(fx, fy) {
++  if (!Number.isFinite(fx) || !Number.isFinite(fy)) return false;
++  const nx = Math.max(0, Math.min(Math.max(0, W - 1), fx));
++  const ny = Math.max(0, Math.min(Math.max(0, H - 1), fy));
++  if (nx !== worldLens.fx || ny !== worldLens.fy) {
++    worldLens.fx = nx; worldLens.fy = ny; worldLens.lastKey = "";
++    return true;
++  }
++  return false;
++}
++function lensWindow(cssW, cssH) {
++  const cols = Math.max(1, Math.ceil(cssW / worldLens.px));
++  const rows = Math.max(1, Math.ceil(cssH / worldLens.px));
++  const width = Math.min(W, cols), height = Math.min(H, rows);
++  const x0 = W <= cols ? 0 : Math.max(0, Math.min(W - width,
++    Math.floor(worldLens.fx - (width - 1) / 2)));
++  const y0 = H <= rows ? 0 : Math.max(0, Math.min(H - height,
++    Math.floor(worldLens.fy - (height - 1) / 2)));
++  return { x0, y0, x1: x0 + width - 1, y1: y0 + height - 1,
++    cols, rows, width, height };
++}
++function lensCellXY(x, y, win, ox, oy) {
++  return { x: ox + (x - win.x0) * worldLens.px,
++    y: oy + (y - win.y0) * worldLens.px };
++}
++function clampLensPanel(left, top) {
++  const panel = $("world-lens"); if (!panel || !stage) return;
++  const bounds = stage.getBoundingClientRect();
++  const box0 = panel.getBoundingClientRect();
++  const maxW = Math.min(bounds.width, LENS_MAX_COLS * worldLens.px + 2);
++  const maxH = Math.min(bounds.height, LENS_MAX_ROWS * worldLens.px + 36);
++  panel.style.width = Math.min(maxW, Math.max(Math.min(220, maxW), box0.width)) + "px";
++  panel.style.height = Math.min(maxH, Math.max(Math.min(150, maxH), box0.height)) + "px";
++  const box = panel.getBoundingClientRect();
++  const maxLeft = Math.max(bounds.left, bounds.right - box.width);
++  const maxTop = Math.max(bounds.top, bounds.bottom - box.height);
++  panel.style.left = Math.max(bounds.left, Math.min(maxLeft, left)) + "px";
++  panel.style.top = Math.max(bounds.top, Math.min(maxTop, top)) + "px";
++  panel.style.right = "auto"; panel.style.bottom = "auto";
++}
++function saveWorldLensLayout() {
++  const panel = $("world-lens"); if (!panel) return;
++  const r = panel.getBoundingClientRect();
++  try { localStorage.setItem(WORLD_LENS_PREF_KEY, JSON.stringify({ x: r.left, y: r.top, w: r.width, h: r.height })); } catch (_) {}
++}
++function restoreWorldLensLayout() {
++  const panel = $("world-lens"); if (!panel) return;
++  let p = null; try { p = JSON.parse(localStorage.getItem(WORLD_LENS_PREF_KEY) || "null"); } catch (_) {}
++  if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return;
++  if (Number.isFinite(p.w)) panel.style.width = Math.max(220, p.w) + "px";
++  if (Number.isFinite(p.h)) panel.style.height = Math.max(150, p.h) + "px";
++  clampLensPanel(p.x, p.y);
++}
++function updateWorldLensFocus() {
++  if (playMode && hero) return lensFocus(hero.x, hero.y);
++  if (objectDrag && objectDrag.to) return lensFocus(objectDrag.to.x, objectDrag.to.y);
++  if (moveArmed) return lensFocus(moveArmed.x, moveArmed.y);
++  if (selectedInstance && objects[selectedInstance.y] && objects[selectedInstance.y][selectedInstance.x] != null) {
++    return lensFocus(selectedInstance.x, selectedInstance.y);
++  }
++  if (selectTool && inspectPos) return lensFocus(inspectPos.x, inspectPos.y);
++  if (worldLens.pointer) {
++    const r = stage.getBoundingClientRect();
++    const ox = (stage.clientWidth - W * tilePx) / 2 + panX;
++    const oy = (stage.clientHeight - H * tilePx) / 2 + panY;
++    return lensFocus(Math.floor((worldLens.pointer.x - r.left - ox) / tilePx),
++      Math.floor((worldLens.pointer.y - r.top - oy) / tilePx));
++  }
++  return false;
++}
++function paintLens() {
++  const panel = $("world-lens"), cv = $("world-lens-cv");
++  if (!LENS_ENABLED || !worldLens.on || !panel || !cv || !tiles.length || !W || !H ||
++      document.body.classList.contains("clean") || document.body.classList.contains("panels-hidden")) return;
++  try {
++    if (!worldLens.ready) lensFocus(W / 2, H / 2);
++    updateWorldLensFocus();
++    const cssW = cv.clientWidth, cssH = cv.clientHeight;
++    if (!(cssW > 0 && cssH > 0)) return;
++    const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
++    const bw = Math.round(cssW * dpr), bh = Math.round(cssH * dpr);
++    const key = [lensWorldStamp, worldLens.fx, worldLens.fy, worldLens.px, bw, bh, dpr].join(":");
++    if (key === worldLens.lastKey) return;
++    if (cv.width !== bw || cv.height !== bh) { cv.width = bw; cv.height = bh; }
++    const c = cv.getContext("2d");
++    if (!c) throw new Error("lens canvas unavailable");
++    c.setTransform(dpr, 0, 0, dpr, 0, 0);
++    c.imageSmoothingEnabled = false;
++    c.clearRect(0, 0, cssW, cssH);
++    c.fillStyle = "#101116"; c.fillRect(0, 0, cssW, cssH);
++    const win = lensWindow(cssW, cssH), S = worldLens.px;
++    const ox = win.width < win.cols ? (cssW - win.width * S) / 2 : 0;
++    const oy = win.height < win.rows ? (cssH - win.height * S) / 2 : 0;
++    // Read map data directly. Never sample canvas/baseCv: those pixels may
++    // represent one world tile each on a 500x500 map.
++    for (let y = win.y0; y <= win.y1; y++) {
++      const row = tiles[y]; if (!row) continue;
++      for (let x = win.x0; x <= win.x1; x++) {
++        const p = lensCellXY(x, y, win, ox, oy), id = row[x];
++        const im = tileFrameImage(id);
++        if (im) c.drawImage(im, p.x, p.y, S, S);
++        else { c.fillStyle = colorOf[id] || "#1c1c1c"; c.fillRect(p.x, p.y, S, S); }
++      }
++    }
++    // Keep the object pass small and region-bounded; omit non-world overlays.
++    for (let y = win.y0; y <= win.y1; y++) {
++      const row = objects[y]; if (!row) continue;
++      for (let x = win.x0; x <= win.x1; x++) {
++        const cell = row[x], id = objTid(cell); if (id == null) continue;
++        if (playMode && walkingAnchors.has(x + "," + y)) continue;
++        const p = lensCellXY(x, y, win, ox, oy), size = objSize(cell), im = tileFrameImage(id);
++        if (im) {
++          c.fillStyle = "rgba(0,0,0,.30)"; c.beginPath();
++          c.ellipse(p.x + S / 2, p.y + S * .88, S * .34 * size, S * .13 * size, 0, 0, Math.PI * 2); c.fill();
++          drawFxTile(c, id, im, p.x + (S - S * size) / 2, p.y + S - S * size, S * size, S * size);
++        } else {
++          const r = S * .28 * size, cx = p.x + S / 2, cy = p.y + S / 2;
++          c.fillStyle = colorOf[id] || "#fff"; c.strokeStyle = "#000"; c.lineWidth = Math.max(1, S / 12);
++          c.beginPath(); c.moveTo(cx, cy-r); c.lineTo(cx+r, cy); c.lineTo(cx, cy+r); c.lineTo(cx-r, cy); c.closePath(); c.fill(); c.stroke();
++        }
++      }
++    }
++    const drawPerson = (x, y, id, state, dir, melody, size, imageOverride) => {
++      const p = lensCellXY(x, y, win, ox, oy);
++      if (x < win.x0 || y < win.y0 || x > win.x1 || y > win.y1) return;
++      size = Number.isFinite(size) ? Math.max(.25, Math.min(4, size)) : 1;
++      const im = imageOverride || (id != null ? rigTileImage(id, state || "idle", dir || "down") : null);
++      if (im) drawFxTile(c, id, im, p.x+(S-S*size)/2, p.y+S-S*size, S*size, S*size);
++      else { c.fillStyle = melody ? "#c99cff" : "#ffd75f"; c.beginPath(); c.arc(p.x+S/2,p.y+S/2,S*.28*size,0,Math.PI*2); c.fill(); }
++      if (melody) {
++        c.strokeStyle = "rgba(190,120,255,.95)"; c.lineWidth = Math.max(1.5, S/16);
++        c.beginPath(); c.arc(p.x+S/2,p.y+S/2,S*.46*size,0,Math.PI*2); c.stroke();
++        c.fillStyle = "#e3c6ff"; c.font = "bold " + Math.max(9, S*.35) + "px sans-serif";
++        c.textAlign = "center"; c.textBaseline = "bottom"; c.fillText("Melody", p.x+S/2, p.y);
++      }
++    };
++    if (playMode && hero) {
++      const pcId = playHeroTid != null ? playHeroTid : primaryHeroTile();
++      drawPerson(hero.x, hero.y, pcId, "idle", "down", false, playHeroSize,
++        pcId != null ? tileFrameImage(pcId) : null);
++    }
++    npcsReal.forEach(n => {
++      if (playMode && walkingAnchors.has(n.x + "," + n.y)) return;
++      drawPerson(n.x, n.y, n.tile_id, "idle", "down", !!n.melody);
++    });
++    if (playMode) npcs.forEach(n => drawPerson(n.x, n.y, n.tile_id,
++      "idle", rigDirFor(n), !!n.melody));
++    if (!playMode && stroke && stroke.cells) stroke.cells.forEach(cell => {
++      if (cell.x < win.x0 || cell.y < win.y0 || cell.x > win.x1 || cell.y > win.y1) return;
++      const p = lensCellXY(cell.x, cell.y, win, ox, oy);
++      drawGhostCell(c, cell.pv, p.x, p.y, S);
++    });
++    if (!playMode && objectDrag && objectDrag.moved && objectDrag.to) {
++      const cell = objectDrag.to;
++      if (cell.x >= win.x0 && cell.y >= win.y0 && cell.x <= win.x1 && cell.y <= win.y1) {
++        const src = objects[objectDrag.from.y] && objects[objectDrag.from.y][objectDrag.from.x];
++        const id = src == null ? null : objTid(src), im = id == null ? null : tileFrameImage(id);
++        const p = lensCellXY(cell.x, cell.y, win, ox, oy), size = src == null ? 1 : objSize(src);
++        c.save(); c.globalAlpha = .72;
++        if (im) drawFxTile(c, id, im, p.x+(S-S*size)/2, p.y+S-S*size, S*size, S*size);
++        else { c.fillStyle = "rgba(255,215,95,.55)"; c.fillRect(p.x,p.y,S,S); }
++        c.restore();
++      }
++    }
++    if (!playMode) {
++      const sel = (objectDrag && objectDrag.to) || moveArmed || (selectTool && inspectPos);
++      if (sel && sel.x >= win.x0 && sel.y >= win.y0 && sel.x <= win.x1 && sel.y <= win.y1) {
++        const p = lensCellXY(sel.x, sel.y, win, ox, oy);
++        c.save(); c.strokeStyle = "#ffd75f"; c.lineWidth = Math.max(1, S * .08);
++        c.setLineDash([S*.28, S*.16]); c.strokeRect(p.x+2, p.y+2, S-4, S-4); c.restore();
++      }
++    }
++    worldLens.lastKey = key; worldLens.ready = true;
++  } catch (err) {
++    worldLens.on = false;
++    if (!worldLens.failed) { worldLens.failed = true; toast("lens unavailable — map unaffected"); }
++    if (panel) panel.hidden = true;
++  }
++}
++function initWorldLens() {
++  const panel = $("world-lens"), head = $("world-lens-head");
++  if (!LENS_ENABLED || !panel) { if (panel) panel.hidden = true; return; }
++  panel.hidden = !worldLens.on;
++  worldLens.px = 20; // fixed readable detail in v1; lens zoom controls are deferred.
++  $("world-lens-toggle").onclick = () => {
++    worldLens.on = !worldLens.on; panel.hidden = !worldLens.on; worldLens.lastKey = "";
++    if (worldLens.on) updateWorldLensFocus();
++    queueRender();
++  };
++  $("world-lens-close").onclick = () => { worldLens.on = false; panel.hidden = true; };
++  panel.addEventListener("wheel", onCanvasWheel, { passive: false });
++  if (head) {
++    let drag = null;
++    head.addEventListener("pointerdown", e => {
++      if (e.target.closest("button")) return;
++      const r = panel.getBoundingClientRect(); drag = { x: e.clientX, y: e.clientY, left: r.left, top: r.top };
++      try { head.setPointerCapture(e.pointerId); } catch (_) {} e.preventDefault();
++    });
++    head.addEventListener("pointermove", e => {
++      if (!drag) return;
++      clampLensPanel(drag.left+e.clientX-drag.x, drag.top+e.clientY-drag.y);
++    });
++    const done = () => { if (drag) saveWorldLensLayout(); drag = null; };
++    head.addEventListener("pointerup", done); head.addEventListener("pointercancel", done);
++  }
++  const resize = $("world-lens-resize");
++  if (resize) {
++    let sizing = null;
++    resize.addEventListener("pointerdown", e => {
++      const r = panel.getBoundingClientRect(); sizing = { x:e.clientX, y:e.clientY, w:r.width, h:r.height };
++      try { resize.setPointerCapture(e.pointerId); } catch (_) {} e.preventDefault(); e.stopPropagation();
++    });
++    resize.addEventListener("pointermove", e => {
++      if (!sizing) return;
++      const bounds = stage.getBoundingClientRect();
++      const r = panel.getBoundingClientRect();
++      panel.style.width = Math.max(Math.min(220,bounds.width), Math.min(bounds.right-r.left,LENS_MAX_COLS*worldLens.px+2,sizing.w+e.clientX-sizing.x)) + "px";
++      panel.style.height = Math.max(Math.min(150,bounds.height), Math.min(bounds.bottom-r.top,LENS_MAX_ROWS*worldLens.px+36,sizing.h+e.clientY-sizing.y)) + "px";
++      worldLens.lastKey = ""; queueRender();
++    });
++    const sizeDone = () => { if (sizing) saveWorldLensLayout(); sizing = null; };
++    resize.addEventListener("pointerup", sizeDone); resize.addEventListener("pointercancel", sizeDone);
++  }
++  stage.addEventListener("pointermove", e => {
++    if (panel.contains(e.target)) return;
++    worldLens.pointer = { x:e.clientX, y:e.clientY };
++    if (!playMode && updateWorldLensFocus() && worldLens.on) queueRender(false);
++  });
++  stage.addEventListener("pointerdown", e => {
++    if (panel.contains(e.target)) return;
++    worldLens.pointer = { x:e.clientX, y:e.clientY };
++    if (!playMode && updateWorldLensFocus() && worldLens.on) queueRender(false);
++  });
++  restoreWorldLensLayout();
++  const initial = panel.getBoundingClientRect(); clampLensPanel(initial.left, initial.top);
++  window.addEventListener("resize", () => {
++    worldLens.lastKey = ""; const r = panel.getBoundingClientRect(); clampLensPanel(r.left, r.top); saveWorldLensLayout();
++  });
++  queueRender();
++}
+ let renderQueued = false;
+-function queueRender() {
++function queueRender(lensContentChanged) {
++  if (lensContentChanged !== false) lensWorldStamp++;
+   if (renderQueued) return;
+   renderQueued = true;
+   requestAnimationFrame(() => { renderQueued = false; render(); });
+@@ -7192,12 +7486,14 @@ function render() {
+     // for wall cells, a glowing dashed route for patrol joins.
+     drawSuggestGhost();
+     // v4.8: the working selection wears a gold dashed outline on the map
+-    const _sel = moveArmed || (selectTool && inspectPos);
++    const _sel = (objectDrag && objectDrag.to) || moveArmed || (selectTool && inspectPos);
+     if (_sel) {
+       ctx.save();
+       ctx.strokeStyle = "#ffd75f"; ctx.lineWidth = Math.max(2, tilePx * 0.08);
+       ctx.setLineDash([tilePx * 0.28, tilePx * 0.16]);
+-      ctx.strokeRect(_sel.x * tilePx + 3, _sel.y * tilePx + 3, tilePx - 6, tilePx - 6);
++      const inset = Math.min(3, tilePx * 0.12);
++      ctx.strokeRect(_sel.x * tilePx + inset, _sel.y * tilePx + inset,
++        Math.max(0, tilePx - inset * 2), Math.max(0, tilePx - inset * 2));
+       ctx.restore();
+     }
+   }
+@@ -7297,10 +7593,31 @@ function render() {
+       if (!visGrid[y][x]) ctx.fillRect(x * tilePx, y * tilePx, tilePx, tilePx);
+     }
+   }
++  if (objectDrag && objectDrag.moved && objectDrag.to) {
++    const source = objects[objectDrag.from.y] && objects[objectDrag.from.y][objectDrag.from.x];
++    const im = source == null ? null : tileFrameImage(objTid(source));
++    const size = source == null ? 1 : objSize(source);
++    const gx = objectDrag.to.x * tilePx, gy = objectDrag.to.y * tilePx;
++    ctx.save(); ctx.globalAlpha = 0.72;
++    if (im) ctx.drawImage(im, gx, gy + tilePx - tilePx * size, tilePx * size, tilePx * size);
++    else { ctx.fillStyle = "rgba(255,215,95,.55)"; ctx.fillRect(gx, gy, tilePx, tilePx); }
++    ctx.restore();
++  }
+   if (playMode && worldWeather !== "clear") drawWeather();  // v4.1: the sky performs
+   if (clipCaption) drawClipCaption();   // v5.53: auto-clip subtitles — her words on the film
++  followPlayHero();                    // center the active character, only during play
+   layout();   // v2.2: re-center + apply pan offset after every draw
+   if (typeof renderMinimap === "function") renderMinimap();  // v5.61.0: throttled live minimap
++  paintLens();                         // v6.1: same queued render, local tile window only
++}
++
++// The camera is expressed in stage-local pixels, so centering the controlled
++// character here is independent of the browser window's origin or HUD height.
++function followPlayHero() {
++  if (!playMode || buildBreak || !hero || !W || !H) return;
++  panX = (W / 2 - hero.x - 0.5) * tilePx;
++  panY = (H / 2 - hero.y - 0.5) * tilePx;
++  clampPan();
+ }
+ 
+ // ---- painting -------------------------------------------------------------
+@@ -7311,6 +7628,51 @@ function evCell(e) {
+   if (x < 0 || y < 0 || x >= W || y >= H) return null;
+   return { x, y };
+ }
++function updateObjectDrag(x, y) {
++  if (!objectDrag) return;
++  objectDrag.x = x; objectDrag.y = y;
++  if (!objectDrag.moved && Math.hypot(x - objectDrag.startX, y - objectDrag.startY) >= 6) {
++    objectDrag.moved = true;
++    objectDrag.to = evCell({ clientX: x, clientY: y });
++  }
++  if (objectDrag.moved) {
++    objectDrag.to = evCell({ clientX: x, clientY: y });
++    queueRender();
++    if (!objectDragFrame) objectDragFrame = requestAnimationFrame(objectDragAutoPan);
++  }
++}
++function objectDragAutoPan() {
++  objectDragFrame = 0;
++  const drag = objectDrag;
++  if (!drag || !drag.moved) return;
++  const r = stage.getBoundingClientRect(), edge = 48;
++  const speed = d => Math.ceil(3 * Math.min(1, Math.max(0, d / edge)));
++  let dx = drag.x < r.left + edge ? speed(r.left + edge - drag.x)
++    : drag.x > r.right - edge ? -speed(drag.x - (r.right - edge)) : 0;
++  let dy = drag.y < r.top + edge ? speed(r.top + edge - drag.y)
++    : drag.y > r.bottom - edge ? -speed(drag.y - (r.bottom - edge)) : 0;
++  if (!dx && !dy) return;
++  const px = panX, py = panY;
++  panX += dx; panY += dy;
++  clampPan();
++  if (panX === px && panY === py) return;
++  layout();                         // canvas bounds now include the new pan offset
++  drag.to = evCell({ clientX: drag.x, clientY: drag.y });
++  queueRender();
++  objectDragFrame = requestAnimationFrame(objectDragAutoPan);
++}
++async function finishObjectDrag(e, cancelled) {
++  const drag = objectDrag;
++  if (!drag || drag.pointerId !== e.pointerId) return;
++  if (objectDragFrame) cancelAnimationFrame(objectDragFrame);
++  objectDragFrame = 0; objectDrag = null;
++  if (cancelled) { queueRender(); return; }
++  if (!drag.moved) { await inspectTap(drag.from); return; }
++  const to = evCell(e);
++  if (!to || (to.x === drag.from.x && to.y === drag.from.y)) { queueRender(); return; }
++  moveArmed = drag.from;
++  await moveTap(to);
++}
+ function brushValue() {
+   if (paintLayer() === "collision") return erasing ? false : selCollide;
+   if (paintLayer() === "objects")   return erasing ? null  : selTile;
+@@ -8654,6 +9016,8 @@ canvas.addEventListener("pointerdown", async e => {
+   try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+   if (ptrs.size === 2) {
+     // v2.1: second finger down — drop any in-progress paint, gesture takes over
++    if (objectDragFrame) cancelAnimationFrame(objectDragFrame);
++    objectDragFrame = 0; objectDrag = null;
+     gesture = null;
+     if (stroke) { stroke = null; hideScope(); queueRender(); }  // v5.45: ghost-only — nothing was written
+     if (hstroke) { hstroke = null; queueRender(); }  // v5.45.2: ghost-only — grid untouched, no refresh needed
+@@ -8666,6 +9030,18 @@ canvas.addEventListener("pointerdown", async e => {
+     return;
+   }
+   const cell = evCell(e); if (!cell) return;
++  // Existing objects can be grabbed directly while building. A tap still
++  // opens the normal inspector; a drag moves the same server-owned instance.
++  if ((!playMode || buildBreak) && !erasing &&
++      (selectTool || paintLayer() === "objects") &&
++      !(buildBreak && hero && cell.x === hero.x && cell.y === hero.y) &&
++      objects[cell.y] && objects[cell.y][cell.x] != null) {
++    selectedInstance = { x: cell.x, y: cell.y };
++    inspectPos = { x: cell.x, y: cell.y };
++    objectDrag = { pointerId: e.pointerId, from: cell, to: cell,
++      startX: e.clientX, startY: e.clientY, x: e.clientX, y: e.clientY, moved: false };
++    return;
++  }
+   // v5.61 Stage 5: shell drawer outside-tap. A confirmed map tap with no tool
+   // armed tells the parent shell to close the Build Drawer. The parent reads
+   // live iframe state (itemPlace/npcPlace/brush) so an active placement never
+@@ -8753,7 +9129,7 @@ function onGestureMove() {
+   // v2.4: quantize zoom to whole px — at 64x64 a redraw paints 4096 tiles, so
+   // only re-render when the integer size actually changes. Finger tremor no
+   // longer spams redraws; panning stays cheap (layout only, no redraw).
+-  const newPx = Math.max(8, Math.min(64, Math.round(gesture.startPx * dist / gesture.startDist)));
++  const newPx = Math.max(1, Math.min(maxTilePx(), Math.round(gesture.startPx * dist / gesture.startDist)));
+   if (newPx !== tilePx) { manualZoom = true; zoomAt(mid.x, mid.y, newPx); }
+   panX += mid.x - gesture.lastMid.x;
+   panY += mid.y - gesture.lastMid.y;
+@@ -8763,6 +9139,9 @@ function onGestureMove() {
+ canvas.addEventListener("pointermove", e => {
+   if (ptrs.has(e.pointerId)) ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+   if (ptrs.size >= 2) { e.preventDefault(); onGestureMove(); return; }
++  if (objectDrag && objectDrag.pointerId === e.pointerId) {
++    e.preventDefault(); updateObjectDrag(e.clientX, e.clientY); return;
++  }
+   if (panMode) {
+     if (!panStart) return;
+     e.preventDefault();
+@@ -8886,12 +9265,14 @@ function endStroke() {
+ }
+ canvas.addEventListener("pointerup", e => {
+   const mine = e.pointerId === lpId;   // v5.45.1: the long-press-tracked finger
++  if (objectDrag && objectDrag.pointerId === e.pointerId) finishObjectDrag(e, false);
+   ptrs.delete(e.pointerId);
+   if (ptrs.size < 2) gesture = null;
+   if (mine) { firePendingTap(e); disarmLongPress(); }   // v5.45.1: one-shot tools commit on the quick lift
+   if (ptrs.size === 0) { touchDrag = false; endStroke(); endHeightStroke(); queueRender(); }  // v5.29; v5.36.1: one catch-up redraw
+ });
+ canvas.addEventListener("pointercancel", e => {
++  if (objectDrag && objectDrag.pointerId === e.pointerId) finishObjectDrag(e, true);
+   ptrs.delete(e.pointerId);
+   touchDrag = false;   // v5.36.1
+   gesture = null; panStart = null;
+@@ -8907,25 +9288,28 @@ canvas.addEventListener("pointercancel", e => {
+ // the browser's page zoom and the gesture routes into the existing zoomAt(),
+ // anchored at the cursor, exactly like the HUD's + / − buttons. Plain wheel
+ // keeps today's behavior (nothing is bound to it — there is no scroll
+-// container), keyboard Ctrl+Plus stays the browser's (the v5.51.2 hint covers
+-// it), and touch pinch keeps its own Pointer Events path.
++// container), and touch pinch keeps its own Pointer Events path.
+ let _pinchAccum = 0;   // v5.51.3: accumulated ctrl+wheel delta between zoom steps
+ function onCanvasWheel(e) {
++  if (e.__crumbsLensWheelHandled) return;
++  e.__crumbsLensWheelHandled = true;
+   if (!e.ctrlKey) return;              // plain wheel: no binding today — untouched
+   e.preventDefault();                  // block the browser's page zoom
+   const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;  // wheel lines -> px
+   _pinchAccum += dy;
+-  // v5.51.3: sweep continuously — apply in the same 8px steps as the +/−
+-  // buttons so one pinch sweeps smoothly instead of jumping; zoomAt clamps.
++  // v5.51.3: sweep continuously — use fine steps in the compact range so
++  // large maps retain useful control all the way down to 1px tiles.
+   const THRESH = 50;
+   const steps = Math.trunc(_pinchAccum / THRESH);
+   if (steps) {
+     _pinchAccum -= steps * THRESH;
+     manualZoom = true;
+-    zoomAt(e.clientX, e.clientY, tilePx - steps * 8);  // pinch-out (dy<0) zooms in
++    const step = tilePx <= 8 ? 1 : 8;
++    zoomAt(e.clientX, e.clientY, tilePx - steps * step);  // pinch-out (dy<0) zooms in
+   }
+ }
+ canvas.addEventListener("wheel", onCanvasWheel, { passive: false });
++stage.addEventListener("wheel", onCanvasWheel, { passive: false }); // wheel over empty stage/lens still reaches the main camera
+ 
+ // v1.7 camera: Move toggles pan mode, -/+ zoom, Fit re-fits the screen
+ $("btn-pan").onclick = () => {
+@@ -8935,10 +9319,9 @@ $("btn-pan").onclick = () => {
+ };
+ 
+ // ---- v5.67.0: keyboard movement — Lloyd's split ---------------------------
+-// Arrow keys move the MAP (pan the camera, one tile per press, in the
+-// arrow's direction). WASD moves the CHARACTER, in Play mode only, riding
+-// the exact same doStep() the D-pad and gamepad use. Nothing here fires
+-// while you're typing in a field, and Ctrl/Meta/Alt combos stay the
++// In build mode, arrows pan the MAP and WASD moves the selected placed object.
++// In play mode both key groups move the controlled character through doStep().
++// Nothing here fires while you're typing in a field, and Meta/Alt combos stay the
+ // browser's. The D-pad, tap-to-walk, and controller paths are untouched.
+ function kbTypingTarget(t) {
+   return !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" ||
+@@ -8957,21 +9340,55 @@ function kbCharStep(dx, dy) {
+   kbStepCool = now + Math.max((typeof RULES !== "undefined" && RULES.walk_ms) || 140, 150);
+   doStep(dx, dy, false);
+ }
++function kbMoveSelectedObject(dx, dy) {
++  if (!selectedInstance || !objects[selectedInstance.y] ||
++      objects[selectedInstance.y][selectedInstance.x] == null) return false;
++  if (buildBreak && hero && selectedInstance.x === hero.x && selectedInstance.y === hero.y) return true;
++  const now = performance.now();
++  if (now < kbStepCool) return true;
++  const to = { x: selectedInstance.x + dx, y: selectedInstance.y + dy };
++  if (to.x < 0 || to.y < 0 || to.x >= W || to.y >= H) return true;
++  kbStepCool = now + 150;
++  moveArmed = { x: selectedInstance.x, y: selectedInstance.y };
++  moveTap(to);
++  return true;
++}
+ function onKbMove(e) {
+-  if (e.ctrlKey || e.metaKey || e.altKey) return;
+   if (kbTypingTarget(e.target)) return;
++  if (e.ctrlKey && !e.metaKey && !e.altKey) {
++    const key = e.key.toLowerCase();
++    const zoomIn = key === "+" || key === "=" || e.code === "NumpadAdd";
++    const zoomOut = key === "-" || key === "_" || e.code === "NumpadSubtract";
++    if (zoomIn || zoomOut) {
++      e.preventDefault();
++      zoomCenter(zoomIn ? 8 : -8);
++    }
++    return;
++  }
++  if (e.ctrlKey || e.metaKey || e.altKey) return;
++  const activePlay = playMode && !buildBreak;
++  if (activePlay && e.code === "Space") {
++    e.preventDefault(); playInteract(); return;
++  }
+   let handled = true;
+   switch (e.key) {
+-    case "ArrowLeft":  panMapByTiles(-1, 0); break;
+-    case "ArrowRight": panMapByTiles(1, 0); break;
+-    case "ArrowUp":    panMapByTiles(0, -1); break;
+-    case "ArrowDown":  panMapByTiles(0, 1); break;
+-    case "w": case "W": if (playMode) kbCharStep(0, -1); else handled = false; break;
+-    case "s": case "S": if (playMode) kbCharStep(0, 1); else handled = false; break;
+-    case "a": case "A": if (playMode) kbCharStep(-1, 0); else handled = false; break;
+-    case "d": case "D": if (playMode) kbCharStep(1, 0); else handled = false; break;
++    case "ArrowLeft":  if (activePlay) kbCharStep(-1, 0); else panMapByTiles(-1, 0); break;
++    case "ArrowRight": if (activePlay) kbCharStep(1, 0); else panMapByTiles(1, 0); break;
++    case "ArrowUp":    if (activePlay) kbCharStep(0, -1); else panMapByTiles(0, -1); break;
++    case "ArrowDown":  if (activePlay) kbCharStep(0, 1); else panMapByTiles(0, 1); break;
++    case "w": case "W": if (activePlay) kbCharStep(0, -1); else handled = false; break;
++    case "s": case "S": if (activePlay) kbCharStep(0, 1); else handled = false; break;
++    case "a": case "A": if (activePlay) kbCharStep(-1, 0); else handled = false; break;
++    case "d": case "D": if (activePlay) kbCharStep(1, 0); else handled = false; break;
++    case " ": if (activePlay) { e.preventDefault(); playInteract(); } else handled = false; break;
+     default: handled = false;
+   }
++  if (!activePlay && !handled) {
++    const key = e.key.toLowerCase();
++    const delta = key === "w" ? [0, -1] : key === "s" ? [0, 1]
++      : key === "a" ? [-1, 0] : key === "d" ? [1, 0] : null;
++    if (delta) handled = kbMoveSelectedObject(delta[0], delta[1]);
++  }
+   if (handled) e.preventDefault();
+ }
+ document.addEventListener("keydown", onKbMove);
+@@ -9071,6 +9488,19 @@ async function playTap(cell) {
+   };
+   heroTimer = setTimeout(step, 0);
+ }
++function playInteract() {
++  if (!playMode || buildBreak || !hero || playOver) return;
++  if (melodyNpc &&
++      Math.max(Math.abs(melodyNpc.x - hero.x), Math.abs(melodyNpc.y - hero.y)) <= 2) {
++    openMelDock(); return;
++  }
++  const nearby = walkerNear(hero.x, hero.y)
++    .filter(n => n.interactive !== false)
++    .sort((a, b) => Math.max(Math.abs(a.x - hero.x), Math.abs(a.y - hero.y)) -
++                    Math.max(Math.abs(b.x - hero.x), Math.abs(b.y - hero.y)));
++  if (nearby.length) { fireWalkerInteract(nearby[0]); return; }
++  toast("nothing nearby to interact with");
++}
+ // v5.47: the always-visible Play — the menu button and the floating FAB
+ // share this one toggle. Entering snapshots camera + selection; exiting
+ // hands both back exactly (restoreCameraSel).
+@@ -9082,7 +9512,7 @@ async function togglePlay() {
+     buildBreakUIOff();   // v5.29: a fresh run never starts mid-break
+     const r = await api("/api/play/start", {});
+     if (!r.ok) { toast("play failed"); return; }
+-    playMode = true; hero = { x: r.x, y: r.y };
++    playMode = true; document.body.classList.add("play-follow"); hero = { x: r.x, y: r.y };
+     walkerShown = new Set();   // v5.40: fresh hellos for a fresh run
+     // v5.29: the flagged PC leads this run — his sprite and his size.
+     // No flags: the tile pick (or the gold circle, as before).
+@@ -9123,7 +9553,7 @@ async function togglePlay() {
+   } else {
+     await api("/api/play/stop", {});
+     if (buildBreak) buildBreakUIOff();   // v5.29: leaving play ends the break too (timers already cleared below)
+-    playMode = false; hero = null; heroSwimming = false; heroInDeep = false;
++    playMode = false; document.body.classList.remove("play-follow"); hero = null; heroSwimming = false; heroInDeep = false;
+     playHeroTid = null; playHeroSize = 1.0;   // v5.29: run's hero pick rests
+     if (heroTimer) { clearInterval(heroTimer); heroTimer = null; }
+     if (npcTimer) { clearInterval(npcTimer); npcTimer = null; }   // v3.4: walkers rest
+@@ -14221,7 +14651,10 @@ function zoomCenter(d) {
+   if (d > 0 && tilePx >= maxTilePx() && maxTilePx() < 64)
+     { toast("max zoom-in for a " + W + "×" + H + " map"); return; }
+   const r = stage.getBoundingClientRect();
+-  zoomAt(r.left + r.width / 2, r.top + r.height / 2, tilePx + d);
++  // Keep familiar 8px steps at normal zoom, but use 1px steps in the
++  // compact range so a large map can be zoomed smoothly from 8px down to 1px.
++  const step = tilePx <= 8 ? 1 : 8;
++  zoomAt(r.left + r.width / 2, r.top + r.height / 2, tilePx + Math.sign(d) * step);
+ }
+ $("zoom-in").onclick  = () => zoomCenter(8);
+ $("zoom-out").onclick = () => zoomCenter(-8);
+@@ -17493,6 +17926,7 @@ function initPanelSystem() {
+   initSheetGrab();    // sheet chrome never moves — wire once, not per mount
+   initWheel();        // v5.61.0: color wheel popup
+   initMinimap();      // v5.61.0: dynamic minimap with static toggle
++  initWorldLens();    // v6.1: bounded, read-only detail view
+   initPlayFab();
+   initBudgetStrip();
+   initReaderPagers();   // v5.58 (C-2): paged navigation on pilot reader sheets
+@@ -22185,7 +22619,12 @@ var TOOLS=[
+   {id:"pan",label:"Pan",ico:"✋",btn:"btn-pan",hint:"Drag the map to move around."},
+   {id:"traits",label:"Traits",ico:"✨",btn:"btn-traits",hint:"Stamp nature traits: hot, cold, sharp, wood, food."},
+   {id:"link",label:"Collision stamp",ico:"🔗",btn:"btn-link",dynHint:nwcLinkHint},
+-  {id:"clear",label:"Clear layer",ico:"🗑",btn:"btn-clear",hint:"Clears the current layer (asks first, undoable)."}
++  {id:"clear",label:"Clear layer",ico:"🗑",btn:"btn-clear",hint:"Clears the current layer (asks first, undoable)."},
++  {id:"edit-tiles",label:"Edit tiles",ico:"✏️",btn:"btn-custom-edit",hint:"Rename, recategorize, or remove a custom tile."},
++  {id:"rules",label:"Rules",ico:"📜",btn:"menu-rules"},
++  {id:"world",label:"World",ico:"🌦️",btn:"menu-world"},
++  {id:"items",label:"Items",ico:"🎒",btn:"menu-items"},
++  {id:"folks",label:"Folks",ico:"🧑",btn:"menu-npcs"}
+ ];
+ /* v5.67 stage 3: live state read for the collision-stamp toggle cell. */
+ function nwcLinkHint(){var b=document.getElementById("btn-link");return b?("Now: "+b.textContent):"";}
+@@ -22198,38 +22637,45 @@ function dockPalette(){
+   pal.classList.remove("nwc-floating");pal.classList.add("nwc-docked");
+   dockEl.appendChild(pal);pal.style.left="";pal.style.top="";
+   dockEl.classList.remove("nwc-collapsed");
+-  dockBtn.textContent="⤢";dockBtn.title="float the palette";
++  dockBtn.hidden=true;dockBtn.textContent="⤢";dockBtn.title="drag the handle to float";
+ }
+ function floatPalette(x,y){
+   document.body.appendChild(pal);
+   pal.classList.remove("nwc-docked");pal.classList.add("nwc-floating");
++  dockEl.classList.add("nwc-collapsed");
+   if(x!==undefined){pal.style.left=x+"px";pal.style.top=Math.max(0,y)+"px";}
+-  dockBtn.textContent="⇲";dockBtn.title="dock the palette";
++  dockBtn.hidden=false;dockBtn.textContent="⇲";dockBtn.title="dock the palette";
+ }
+-function openPalette(){pal.hidden=false;dockEl.classList.remove("nwc-collapsed");fab.hidden=true;}
++function openPalette(){pal.hidden=false;if(pal.classList.contains("nwc-docked")){dockEl.classList.remove("nwc-collapsed");}fab.hidden=true;}
+ function hidePalette(){pal.hidden=true;dockEl.classList.add("nwc-collapsed");fab.hidden=false;}
+ document.getElementById("nwc-palette-hide").onclick=hidePalette;
+ dockBtn.onclick=function(){
+-  if(pal.classList.contains("nwc-docked")){floatPalette(Math.max(0,window.innerWidth/2-170),120);}
+-  else{dockPalette();}
++  if(!pal.classList.contains("nwc-docked")){dockPalette();}
+ };
+ fab.onclick=openPalette;
+ document.addEventListener("keydown",function(e){if(e.key==="Escape"){hidePalette();}});
+ /* v5.67 stage 1: drag the header — undocks a docked palette, moves a floating one */
+ (function(){
+-  var head=document.getElementById("nwc-palette-head"),sx,sy,sl,st;
++  var head=document.getElementById("nwc-palette-head"),sx,sy,sl,st,wasDocked,dragging;
+   head.addEventListener("pointerdown",function(e){
+     if(e.target.closest("button")){return;}
+-    if(pal.classList.contains("nwc-docked")){
+-      var r0=pal.getBoundingClientRect();floatPalette(r0.left,r0.top);
+-    }
+     sx=e.clientX;sy=e.clientY;
+     var r=pal.getBoundingClientRect();sl=r.left;st=r.top;
++    wasDocked=pal.classList.contains("nwc-docked");dragging=false;
+     try{head.setPointerCapture(e.pointerId);}catch(err){}
+-    function mv(ev){pal.style.left=(sl+ev.clientX-sx)+"px";pal.style.top=Math.max(0,st+ev.clientY-sy)+"px";}
+-    function up(){head.removeEventListener("pointermove",mv);head.removeEventListener("pointerup",up);}
++    function mv(ev){
++      if(!dragging&&Math.hypot(ev.clientX-sx,ev.clientY-sy)<6){return;}
++      if(!dragging&&wasDocked){floatPalette(sl,st);}
++      dragging=true;
++      var maxL=Math.max(0,window.innerWidth-pal.offsetWidth),maxT=Math.max(0,window.innerHeight-56);
++      pal.style.left=Math.max(0,Math.min(maxL,sl+ev.clientX-sx))+"px";
++      pal.style.top=Math.max(0,Math.min(maxT,st+ev.clientY-sy))+"px";
++      ev.preventDefault();
++    }
++    function up(){head.removeEventListener("pointermove",mv);head.removeEventListener("pointerup",up);head.removeEventListener("pointercancel",up);}
+     head.addEventListener("pointermove",mv);
+     head.addEventListener("pointerup",up);
++    head.addEventListener("pointercancel",up);
+   });
+ })();
+ 
+@@ -22243,10 +22689,11 @@ function clickSubChip(prefix){
+   }
+   return false;
+ }
+-var nwcCurCat=null;
++var nwcCurCat=null,nwcCurTool=null;
+ var nwcSearchText="";
+ function activateCategory(cat){
+   nwcCurCat=cat;
++  nwcCurTool=null;
+   nwcSearchText="";
+   var si=document.getElementById("strip-search");
+   if(si&&si.value){si.value="";si.dispatchEvent(new Event("input",{bubbles:true}));}
+@@ -22355,6 +22802,7 @@ function syncLiveSel(cat,wrap){
+    tap on the tray's own button (audit §8). */
+ function activateTool(tool){
+   nwcCurCat=null;
++  nwcCurTool=tool.id;
+   if(tool.btn){
+     var b=document.getElementById(tool.btn);
+     if(b){b.click();}
+@@ -22419,14 +22867,16 @@ function applyNwcGating(){
+   var ownerBtn=document.getElementById("menu-users");
+   var owner=!!(ownerBtn&&!ownerBtn.hidden);
+   var hide=function(el,on){if(el){el.hidden=!!on;}};
+-  hide(catsEl,!owner);hide(nwcSecLabel(catsEl),!owner);
+-  hide(toolsEl,!owner);hide(nwcSecLabel(toolsEl),!owner);
+-  hide(dockEl,!owner);
++  // Tile/tool grids and their shared palette are the normal editor surface;
++  // account ownership gates only the privileged import/diagnostic actions.
++  hide(catsEl,false);hide(nwcSecLabel(catsEl),false);
++  hide(toolsEl,false);hide(nwcSecLabel(toolsEl),false);
++  hide(dockEl,false);
+   /* v5.67 stage 3: probe diagnostic + import/sheet buttons are owner-only too. */
+   hide(document.getElementById("palette-probe"),!owner);
+   hide(document.getElementById("btn-import"),!owner);
+   hide(document.getElementById("btn-sheet"),!owner);
+-  if(!owner){hide(fab,true);}else{fab.hidden=pal.hidden;}
++  fab.hidden=pal.hidden;
+ }
+ function buildCell(kind,item){
+   var d=document.createElement("div");d.className="nwc-cell";d.setAttribute("data-id",item.id);
+@@ -22444,7 +22894,7 @@ function buildCell(kind,item){
+    selector); the main script's own show/hide logic keeps working. */
+ function moveOrphans(){
+   if(!detailEl){return;}
+-  var ids=["anim-preview","sel-card","sel-empty","tile-edit-form"],i,el;
++  var ids=["anim-preview","sel-card","sel-empty","tile-edit-form","theme-row","stamp-row","scatter-row","traits-morph","btn-patrol-done"],i,el;
+   for(i=0;i<ids.length;i++){
+     el=document.getElementById(ids[i]);
+     if(el&&el.parentNode!==detailEl){detailEl.appendChild(el);}
+@@ -22459,13 +22909,14 @@ function moveOrphans(){
+    editor opened. Otherwise it stays out of the way. */
+ function refreshDetail(){
+   if(!detailEl){return;}
+-  var show=!!nwcCurCat;
++  var show=!!nwcCurCat||!!nwcCurTool;
+   var sc=document.getElementById("sel-card"),tef=document.getElementById("tile-edit-form");
+   if((sc&&!sc.hidden)||(tef&&!tef.hidden)){show=true;}
+   detailEl.hidden=!show;
+ }
+ (function init(){
+   var i;
++  dockBtn.hidden=true;
+   for(i=0;i<CATS.length;i++){catsEl.appendChild(buildCell("cat",CATS[i]));}
+   for(i=0;i<TOOLS.length;i++){toolsEl.appendChild(buildCell("tool",TOOLS[i]));}
+   palTitle.textContent="Palette";
+diff --git a/tests/keyboard_move_client_test.js b/tests/keyboard_move_client_test.js
+index d78baa1..4aa66fd 100644
+--- a/tests/keyboard_move_client_test.js
++++ b/tests/keyboard_move_client_test.js
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env node
+-// keyboard_move_client_test.js — v5.67.0 keyboard movement (Lloyd's split).
+-// Arrow keys pan the MAP; WASD moves the CHARACTER in Play mode only.
++// keyboard_move_client_test.js — keyboard movement (Lloyd's split).
++// Build arrows pan the MAP; Play arrows + WASD move the CHARACTER.
+ // Also guards the restored Move toggle: #btn-pan must NOT be in the
+ // v5.67 stage-3 hide list, and its zoom-cluster button + handler must exist.
+ // Run: node tests/keyboard_move_client_test.js
+@@ -35,29 +35,33 @@ check("keyboard block found", start >= 0 && end > start);
+ const src = html.slice(start, end + endMarker.length);
+ 
+ // stubbed globals the block rides on
+-let W = 20, tilePx = 32, panX = 0, panY = 0, playMode = false;
++let W = 20, tilePx = 32;
+ let RULES = { walk_ms: 140 };
+ let layoutCalls = 0, clampCalls = 0;
+-function clampPan() { clampCalls++; panX = Math.max(-500, Math.min(500, panX)); panY = Math.max(-500, Math.min(500, panY)); }
++function clampPan() { clampCalls++; state.panX = Math.max(-500, Math.min(500, state.panX)); state.panY = Math.max(-500, Math.min(500, state.panY)); }
+ function layout() { layoutCalls++; }
+ let steps = [];
+ function doStep(dx, dy, repeat) { steps.push([dx, dy, repeat]); }
++const state = { panX: 0, panY: 0, playMode: false, buildBreak: false };
++let selectedInstance = null, objects = [];
++function moveTap() {}
++function zoomCenter() {}
++function playInteract() {}
++let testNow = 1000;
++const testPerformance = { now: () => testNow };
+ let kbHandler = null;
+ const documentStub = { addEventListener: (ev, fn) => { if (ev === "keydown") kbHandler = fn; } };
+ 
+-// panX/panY/playMode live in module scope in the real page — the test
+-// rebinds them through a shared state object so presses can be observed:
+-const state = { panX: 0, panY: 0, playMode: false };
++// Rebind page state through a shared object so presses can be observed.
+ const src2 = src
+-  .replace("panX -= dx * tilePx;", "state.panX -= dx * tilePx;")
+-  .replace("panY -= dy * tilePx;", "state.panY -= dy * tilePx;")
+-  .replace("if (playMode) kbCharStep(0, -1)", "if (state.playMode) kbCharStep(0, -1)")
+-  .replace("if (playMode) kbCharStep(0, 1)", "if (state.playMode) kbCharStep(0, 1)")
+-  .replace("if (playMode) kbCharStep(-1, 0)", "if (state.playMode) kbCharStep(-1, 0)")
+-  .replace("if (playMode) kbCharStep(1, 0)", "if (state.playMode) kbCharStep(1, 0)");
+-clampPan = function () { state.panX = Math.max(-500, Math.min(500, state.panX)); state.panY = Math.max(-500, Math.min(500, state.panY)); };
++  .replace(/\bpanX\b/g, "state.panX")
++  .replace(/\bpanY\b/g, "state.panY")
++  .replace(/\bplayMode\b/g, "state.playMode")
++  .replace(/\bbuildBreak\b/g, "state.buildBreak");
+ const api = new Function("W", "tilePx", "state", "RULES", "clampPan", "layout", "doStep", "document", "performance",
+-  src2 + "\nreturn { onKbMove, kbTypingTarget };")(W, tilePx, state, RULES, clampPan, layout, doStep, documentStub, performance);
++  "selectedInstance", "objects", "moveTap", "zoomCenter", "playInteract",
++  src2 + "\nreturn { onKbMove, kbTypingTarget };")(W, tilePx, state, RULES, clampPan, layout, doStep, documentStub, testPerformance,
++  selectedInstance, objects, moveTap, zoomCenter, playInteract);
+ check("keydown listener registered", typeof kbHandler === "function" || typeof api.onKbMove === "function");
+ const onKbMove = api.onKbMove;
+ 
+@@ -68,7 +72,7 @@ function key(k, target, mods) {
+   return prevented;
+ }
+ 
+-// arrows pan the camera one tile, in the arrow's direction
++// In Build mode arrows pan the camera one tile, in the arrow's direction
+ state.panX = 0; state.panY = 0;
+ check("ArrowRight handled + prevented", key("ArrowRight") === true);
+ check("ArrowRight moves view right (panX -= tile)", state.panX === -32 && state.panY === 0,
+@@ -77,12 +81,14 @@ key("ArrowLeft"); check("ArrowLeft moves view back", state.panX === 0);
+ key("ArrowDown"); check("ArrowDown moves view down", state.panY === -32);
+ key("ArrowUp"); check("ArrowUp moves view back", state.panY === 0);
+ 
+-// WASD does nothing outside Play mode
++// WASD does nothing outside Play mode when no object is selected
+ steps = [];
+ check("W ignored in edit mode", key("w") === false && steps.length === 0);
+ 
+-// WASD moves the character in Play mode
++// Both arrow keys and WASD move the character in Play mode
+ state.playMode = true;
++key("ArrowRight"); check("Right arrow steps hero right", steps.length === 1 && steps[0][0] === 1 && steps[0][1] === 0, JSON.stringify(steps));
++steps = []; state.playMode = false; key("w"); state.playMode = true; testNow += 200;
+ key("w"); check("W steps hero up", steps.length === 1 && steps[0][0] === 0 && steps[0][1] === -1, JSON.stringify(steps));
+ // cooldown: an immediate second press is swallowed (gamepad-style throttle)
+ // (walk_ms 140 -> cool 150ms; real time has not advanced)
+diff --git a/tests/scale_client_test.js b/tests/scale_client_test.js
+index 9bf71d0..11e4f2b 100644
+--- a/tests/scale_client_test.js
++++ b/tests/scale_client_test.js
+@@ -45,8 +45,8 @@ W = 256; H = 256;
+ check("256x256 -> 16px tiles", maxTilePx() === 16, "got " + maxTilePx());
+ W = 100; H = 500;
+ check("uses the larger dimension", maxTilePx() === 8, "got " + maxTilePx());
+-W = 4096; H = 4096;   // beyond the cap — never less than 8
+-check("never below 8", maxTilePx() === 8, "got " + maxTilePx());
++W = 4096; H = 4096;   // at the cap — 1px tiles keep the backing canvas bounded
++check("never below 1", maxTilePx() === 1, "got " + maxTilePx());
+ 
+ console.log("== visibleTiles ==");
+ W = 500; H = 500; tilePx = 8; panX = 0; panY = 0;
+diff --git a/tests/world_lens_test.js b/tests/world_lens_test.js
+new file mode 100644
+index 0000000..c2e415a
+--- /dev/null
++++ b/tests/world_lens_test.js
+@@ -0,0 +1,66 @@
++#!/usr/bin/env node
++// World lens v1 tests: bounded cell window and event-driven data rendering.
++const fs = require("fs");
++const path = require("path");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
++
++function extract(name) {
++  const start = html.indexOf("function " + name + "(");
++  if (start < 0) throw new Error("not found: " + name);
++  const brace = html.indexOf("{", start); let depth = 0;
++  for (let i = brace; i < html.length; i++) {
++    if (html[i] === "{") depth++;
++    else if (html[i] === "}" && --depth === 0) return html.slice(start, i + 1);
++  }
++  throw new Error("unbalanced function: " + name);
++}
++
++let pass = 0, fail = 0;
++function check(name, condition, detail) {
++  if (condition) { pass++; console.log("  ok: " + name); }
++  else { fail++; console.log("  FAIL: " + name + (detail ? " — " + detail : "")); }
++}
++
++let W = 500, H = 500;
++let worldLens = { fx: 250, fy: 250, px: 20 };
++eval(extract("lensWindow"));
++
++console.log("== bounded lens window ==");
++let win = lensWindow(520, 380);
++check("500x500 max-size lens never exceeds 26x19 cells",
++  win.width <= 26 && win.height <= 19 && win.width * win.height <= 26 * 19,
++  JSON.stringify(win));
++worldLens.fx = 0; worldLens.fy = 0;
++win = lensWindow(520, 380);
++check("top-left focus clamps to map edge", win.x0 === 0 && win.y0 === 0,
++  JSON.stringify(win));
++worldLens.fx = 499; worldLens.fy = 499;
++win = lensWindow(520, 380);
++check("bottom-right focus clamps to map edge", win.x1 === 499 && win.y1 === 499,
++  JSON.stringify(win));
++W = 25; H = 15; worldLens.fx = 12; worldLens.fy = 7;
++win = lensWindow(520, 380);
++check("lens larger than map returns the whole map", win.x0 === 0 && win.y0 === 0 &&
++  win.x1 === 24 && win.y1 === 14, JSON.stringify(win));
++
++console.log("== rendering and lifecycle contract ==");
++const paint = extract("paintLens");
++check("lens reads tile data at its own pixel size", /tileFrameImage\(id\)[\s\S]*drawImage\(im, p\.x, p\.y, S, S\)/.test(paint));
++check("lens never magnifies the main or cached canvas", !/drawImage\(\s*(?:canvas|baseCv)/.test(paint));
++check("lens work is attached to render()", /paintLens\(\);\s*\/\/ v6\.1/.test(html));
++check("render queue remains the only lens scheduler", !/setInterval|setTimeout|requestAnimationFrame/.test(paint));
++check("lens failure is isolated from the main renderer", /catch \(err\)[\s\S]*worldLens\.on = false[\s\S]*lens unavailable/.test(paint));
++check("lens detail is fixed at 20px in v1", /worldLens\.px = 20; \/\/ fixed readable detail in v1/.test(html));
++check("hero renders at its selected size in the lens", /drawPerson\(hero\.x, hero\.y,[\s\S]*playHeroSize/.test(paint));
++check("lens position and size persist per device", /crumbs_world_lens/.test(html) && /localStorage\.setItem\(WORLD_LENS_PREF_KEY/.test(html));
++check("build focus follows pointer unless an object is selected", /stage\.addEventListener\("pointermove"[\s\S]*updateWorldLensFocus/.test(html) && /objectDrag && objectDrag\.to[\s\S]*selectedInstance/.test(html));
++check("lens passes Ctrl-wheel through to the main zoom handler", /panel\.addEventListener\("wheel", onCanvasWheel/.test(html));
++check("lens frame drag and resize clamp within the stage", /function clampLensPanel[\s\S]*stage\.getBoundingClientRect\(\)/.test(html) && /world-lens-resize/.test(html));
++check("lens previews remain read-only and paint from data", /drawGhostCell\(c, cell\.pv/.test(paint) && /pointer-events:\s*none/.test(html.slice(html.indexOf("#world-lens {"), html.indexOf("#world-lens\[hidden\]"))));
++const styleBlock = html.slice(html.indexOf("<style>"), html.indexOf("</style>"));
++check("lens canvas lets map pointer input pass through", /#world-lens\s*\{[^}]*pointer-events:\s*none/.test(styleBlock));
++check("only the draggable lens frame receives pointer input", /#world-lens-head\s*\{[^}]*pointer-events:\s*auto/.test(styleBlock));
++check("lens furniture clamps to the stage on resize", /function clampLensPanel\([\s\S]*stage\.getBoundingClientRect\(\)/.test(html) && /window\.addEventListener\("resize", \(\) => \{[\s\S]{0,180}clampLensPanel/.test(html));
++
++console.log(`\n${pass} passed, ${fail} failed`);
++process.exitCode = fail ? 1 : 0;
+diff --git a/tests/zoom_invariant_test.js b/tests/zoom_invariant_test.js
+index 93f6a28..a66c794 100644
+--- a/tests/zoom_invariant_test.js
++++ b/tests/zoom_invariant_test.js
+@@ -8,7 +8,7 @@
+ // size, while every HUD chrome rule is fixed-px CSS with zero tilePx
+ // references. This suite locks that invariant in:
+ //   1. static: no tilePx in the stylesheet; no CSS `zoom` on HUD; HUD buttons fixed px
+-//   2. live: zoomAt keeps the tile under the cursor anchored; tilePx clamps [8, maxTilePx]
++//   2. live: zoomAt keeps the tile under the cursor anchored; tilePx clamps [1, maxTilePx]
+ //   3. live: clampPan bounds hold at min and max zoom; layout() folds pan into a translate
+ //   4. static: hero / NPC / Melody sprites are drawn from tile coords × tilePx
+ //             (map content scales with zoom — correctly — and never drifts)
+@@ -75,7 +75,7 @@ ${extract("zoomAt")}
+   const out={};
+   tilePx=32; panX=0; panY=0;
+   zoomAt(683,350,200); out.clampMax=tilePx;   // maxTilePx for 64x64 is 64
+-  zoomAt(683,350,1);   out.clampMin=tilePx;   // floor is 8
++  zoomAt(683,350,1);   out.clampMin=tilePx;   // floor is 1
+   // anchor invariance: the tile under the cursor is identical before/after
+   tilePx=16; panX=0; panY=0;
+   const ax=683, ay=350-48;
+@@ -84,9 +84,9 @@ ${extract("zoomAt")}
+   const tx1=(ax-((1366-64*48)/2+panX))/48, ty1=(ay-((700-64*48)/2+panY))/48;
+   out.anchorTx=Math.abs(tx1-tx0)<1e-9; out.anchorTy=Math.abs(ty1-ty0)<1e-9;
+   out.zoomedTo=48;
+-  // clampPan bounds at min zoom (tilePx=8) and max zoom (tilePx=64)
+-  tilePx=8; panX=1e6; panY=-1e6; clampPan();
+-  out.panMinX=panX===(1366+64*8)/2; out.panMinY=panY===-(700+64*8)/2;
++  // clampPan bounds at min zoom (tilePx=1) and max zoom (tilePx=64)
++  tilePx=1; panX=1e6; panY=-1e6; clampPan();
++  out.panMinX=panX===(1366+64)/2; out.panMinY=panY===-(700+64)/2;
+   tilePx=64; panX=1e6; panY=0; clampPan();
+   out.panMaxX=panX===(1366+64*64)/2;
+   // layout() folds the pan into a plain translate — no scale, ever
+@@ -99,7 +99,7 @@ ${extract("zoomAt")}
+ eval(driver);
+ const zr = globalThis.__zr;
+ check("zoomAt clamps to maxTilePx (64 on a 64x64 map)", zr.clampMax === 64, "got " + zr.clampMax);
+-check("zoomAt clamps to the 8px floor", zr.clampMin === 8, "got " + zr.clampMin);
++check("zoomAt clamps to the 1px floor", zr.clampMin === 1, "got " + zr.clampMin);
+ check("zoomAt lands on the requested tile size", zr.zoomedTo === 48);
+ check("zoomAt keeps the tile under the cursor anchored (x)", zr.anchorTx);
+ check("zoomAt keeps the tile under the cursor anchored (y)", zr.anchorTy);
+@@ -202,8 +202,8 @@ ${html.match(/canvas\.addEventListener\("wheel", onCanvasWheel, \{ passive: fals
+   // direction: pinch-out (negative deltaY) zooms in, pinch-in zooms out
+   tilePx=32; _pinchAccum=0; onCanvasWheel(mk(-60)); out.dirIn=tilePx===40;
+   tilePx=32; _pinchAccum=0; onCanvasWheel(mk(60)); out.dirOut=tilePx===24;
+-  // clamps ride zoomAt: floor 8, and maxTilePx (64 on a 64x64 map)
+-  tilePx=8; _pinchAccum=0; onCanvasWheel(mk(500)); out.clampMin=tilePx===8;
++  // clamps ride zoomAt: floor 1, and maxTilePx (64 on a 64x64 map)
++  tilePx=1; _pinchAccum=0; onCanvasWheel(mk(500)); out.clampMin=tilePx===1;
+   tilePx=64; _pinchAccum=0; onCanvasWheel(mk(-500)); out.clampMax=tilePx===64;
+   return out;
+ })();

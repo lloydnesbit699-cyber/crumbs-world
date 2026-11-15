@@ -1,0 +1,540 @@
+diff --git a/FUNCTION_BOOK_ADDENDUM.md b/FUNCTION_BOOK_ADDENDUM.md
+index 1afb3b1..3dedaef 100644
+--- a/FUNCTION_BOOK_ADDENDUM.md
++++ b/FUNCTION_BOOK_ADDENDUM.md
+@@ -21,5 +21,7 @@ Rules unchanged: no hold-to-magnify scope, no auto-hide HUD (P / button / View m
+ | Grab-to-palette (Stage 5, §17 item 17) — a tap on a placed object (objects layer) grabs it: it rides the palette bar's held slot (#bb-held) on the existing moveArmed machinery and is never dragged under the pointer. Keys/D-pad navigate; a tap on any cell places it (one /api/move, patrol rides along); Esc / right-click / tapping the slot puts it back — it never left the grid, so cancel is just disarming | `grabObjectAt`, `finishGrabTap`, `cancelGrab`, `syncHeldSlot`, `moveTap`, `#bb-held` | `stage5_pointer_client_test.js` |
+ | Move = D-pad mode toggle (Stage 5 follow-up, Lloyd's ruling 2026-10-23) — #btn-pan in the camera pill flips what the universal D-pad's directions mean in Build: Pan (default) = the arrow-key pan path; Nudge = kbMoveSelectedObject, the exact function Build's WASD keys call (one /api/move per step via moveTap, the selection follows — no parallel save path). The button's label names the live mode ("Move: Pan" / "Move: Nudge", lit when Nudge), its title says what tapping does, and the mode persists per device (crumbs_dpad_mode, beside the pad's saved position). While an object is carried (moveArmed) the pad always pans — navigate, then tap to place; the pad never shoves the carried object. In a live Play run the toggle disables (the pad walks the hero there). The drag-pan tool stays retired: nothing here lets a pointer move the map | `dpadMode`, `flipDpadMode`, `syncDpadModeBtn`, `dpadNudgeStep`, `dpadNudgeTick`, `kbMoveSelectedObject`, `#btn-pan` | `stage5_pointer_client_test.js` |
+ | Melody-build locator (Stage 6, §19, Lloyd's ruling 2026-10-23) — when Melody finishes a build Lloyd commissioned (designer room/populate, an accepted ghost suggestion, a mission apply), a temporary event pin drops: listed in Melody's workshop ("📍 Melody built", per-entry Go + ✕, clear-all) and drawn as a violet diamond at EVERY view level — GROUND/FIRST/SURVEY/WORLD, the Build stage, the full-screen lens and the small lens panel — deliberately NOT the shrine treatment (permanent fixtures, WORLD-only gate); the marker is static (no pulse, no render-loop hook). Go moves the VIEW only: Build stage pan / lens center; in Play it sets the waypoint (compass + ring guide the walk) and pops the ladder to WORLD — the hero never teleports, travel stays shrines-only. The split is enforced in the data: `locatorAdd` refuses any event whose `commissioned` flag isn't true, so her future autonomous builds are unmarked finds, never pinned. Pins persist per map in localStorage (`crumbs_locator`, stamped with map W×H) until dismissed; cap 12, oldest drops. Producers are the client-side completion points today; Stage 9's server journal is the future feed through the same `locatorAdd` | `locatorAdd`, `locatorDismiss`, `locatorClear`, `locatorPaint`, `locatorJump`, `locatorDiamond`, `drawLocatorMarkers`, `drawLocatorStage`, `locatorSuggestionSpot`, `locatorCentroid`, `#melody-locator`, `#melody-locator-clear`, `LOCATOR_CAP` | `stage6_locator_client_test.js` |
++| Presence — kind scale table (Stage 7, §16.3 / Ball Room item 14) — one data table owns how big a kind IS relative to the hero (hero = 1.0): whole-name-token rows (insects ≪ hero, humanoids ≈ hero, dragons/golems > hero), a "giant" name modifier that guarantees > hero (max(×3, 1.5); tiny ×0.5, baby ×0.6), taxonomy fallbacks for unlisted kinds (animals 0.6, creatures 1.1), unknown = 1.0. An explicit per-instance build size (≠ 1) still wins everywhere — the table is the default for everything never hand-sized. Applies to placed instances, patrol walkers, standing folks, and the PC (a humanoid hero stays the 1.0 reference; a spider hero is spider-size unless his build size was set on purpose). Melody is exempt — every one of her draw paths is untouched. Adding a species = adding a row | `KIND_RULES`, `KIND_SUB_FALLBACK`, `kindInfo`, `kindScale`, `objDrawSize`, `walkerDrawScale`, `folkDrawScale`, `heroDrawScale` | `stage7_presence_client_test.js` |
++| Tall things in two parts (Stage 7, §16.3 / item 14) — a tall kind (tree family, cactus, pillar/column/obelisk/totem, statue — or any tile whose own height data says tall) placed as an object draws its bottom 42% (the trunk) on the ground pass with a soft gradient shadow offset south-east, and its top slice in an above-hero canopy pass after the objects loop (scan order preserved), so the hero walks UNDER a crown. Parts are pure geometry from the same feet-anchor (bottom-center) math as every other draw, so they stay registered at any zoom/glide. Below `PRESENCE_MIN_PX` (10px tiles — WORLD/overview) the split stands down and tall things draw whole at kind scale; FX/animated tall tiles also draw whole (their motion is one image — slicing is a follow-up). The small lens applies kind scale but never splits. Climbing is a mechanic, not this stage | `kindTall`, `tallParts`, `drawTallSlice`, `drawSoftShadow`, `PRESENCE_MIN_PX`, `PRESENCE_TRUNK`, `PRESENCE_SPREAD` | `stage7_presence_client_test.js` |
+ 
+ Assumptions: shrine spacing is clamped to a third of the map diagonal (a full in-game day of walking exceeds any map); the engine `MAP_MAX` is still 500, so the 1100x1100 world needs that cap raised and performance-tested.
+diff --git a/crumbs_hud.py b/crumbs_hud.py
+index 370c1bf..4a6054d 100644
+--- a/crumbs_hud.py
++++ b/crumbs_hud.py
+@@ -159,7 +159,7 @@ except ImportError:
+     RECOVERY_UNSAFE = "RECOVERY_UNSAFE"
+ 
+ HOST, PORT = "127.0.0.1", int(os.environ.get("PORT", 8778))  # v1.9: $PORT for cloud hosts
+-APP_VERSION = "6.4.7"
++APP_VERSION = "6.4.8"
+ # v5.62: mobile launcher versions. The Android/iOS wrappers check
+ # /api/launcher-version on every launch and self-update when these bump.
+ # Set CRUMBS_LAUNCHER_APK_URL to the public URL of crumbs-world-launcher.apk
+diff --git a/docs/CHANGELOG.md b/docs/CHANGELOG.md
+index 2965846..ff51d1a 100644
+--- a/docs/CHANGELOG.md
++++ b/docs/CHANGELOG.md
+@@ -3,6 +3,10 @@
+ All notable changes, newest first. Phone-verified means Lloyd ran it on
+ his iPhone; anything else is verified on desktop/server only.
+ 
++## v6.4.8 — 2026-10-23
++
++**Stage 7: presence — believable scale (§16.3).** Things are now the size of what they are. A kind table gives every creature and object family a draw scale against the hero (hero = 1.0): a spider is 0.30, a cat 0.50, a goat 0.70, a wolf 0.85, a horse 1.15, a bear 1.25, a dragon 2.0 — with giant/tiny/baby name modifiers multiplying through, and any size hand-set in the builder still winning over the table, so existing hand-sized builds render exactly as before. Melody is exempt — her form and size are hers. **Tall things stand in two parts:** a tree (also cactus, pillars, statues, anything with height) draws its trunk on the ground and its canopy in a pass above the hero and walkers, widened like a crown, over a soft gradient shadow — walk under a tree and you pass beneath its canopy. Below map scale (WORLD, ~10px tiles) the split stands down and things draw whole, though their kind scale still applies. Two honest edges: a tree painted as a ground TILE is still floor paint this stage (only placed tree objects rise), and a hero whose build size was set to exactly 1.0 now reads as unset and takes his kind's size. Verified: stage7_presence_client_test 124/124; full JS suite green (two hero-size guards retargeted to the new size helper, intent unchanged).
++
+ ## v6.4.7 — 2026-10-23
+ 
+ **Stage 6: the Melody-build locator (§19).** When Melody builds something you commissioned, it is findable at last: the build leaves a **pin** — a violet diamond marker, deliberately not the round shrine badge — visible at every view level (GROUND, FIRST, SURVEY, WORLD, and the Build lens), listed in a new **“📍 Melody built”** section of her workshop sheet with its coordinates and a **Go** button. In Build, Go centers the camera (or the full lens) on the build; in Play, the hero never teleports — Go sets the waypoint on it (compass + ring guide the walk, the same sanctioned guidance the shrines use) and pops the view up to WORLD so you can see where it sits. Pins cover her designer rooms and populated areas, accepted map suggestions, and applied missions; they persist on the device until dismissed (per-pin ✕ or clear-all, cap 12). Per Lloyd's split, the locator serves **commissioned builds only** — the pin function itself refuses anything not flagged commissioned, so her future autonomous builds stay the unmarked finds he ruled them. Zero server changes: the client already holds the anchor of everything it asks her to build; her Stage 9 journal will feed the same pins when it lands. Verified: stage6_locator_client_test 46/46; full JS suite green.
+diff --git a/editor.html b/editor.html
+index 824bf19..427899d 100644
+--- a/editor.html
++++ b/editor.html
+@@ -7682,6 +7682,153 @@ function objSize(c) {
+   const a = objA(c);
+   return Math.min(3, Math.max(0.25, +a.size || 1));
+ }
++// ---- Stage 7 (§16.3, Ball Room item 14): presence — believable scale ------
++// Lloyd: "creatures sized to what they are vs the hero (a spider =
++// spider-size; a giant spider = explicitly giant), and tall things get
++// vertical presence — a tree is a trunk + a canopy you can walk under,
++// with a soft shadow — not floor paint." Until now everything drew at
++// ~one tile regardless of what it is; this table is the single source of
++// truth for how big a kind IS, relative to the hero (hero = 1.0). A row
++// matches whole name tokens (the same token language the server's
++// taxonomy guesser speaks); adding a species later = adding a row.
++// FIRST match wins, so the table runs small-to-huge within each family.
++// An explicit per-instance build size (objA.size !== 1) still wins over
++// the table — the table is the DEFAULT for everything never hand-sized.
++const KIND_RULES = [
++  // tall naturals + vertical props — base on the ground, top in the canopy pass
++  { toks: ["tree", "oak", "pine", "palm", "willow", "birch", "maple", "cedar", "redwood", "baobab", "elm", "poplar"], s: 1.8, tall: true },
++  { toks: ["cactus"], s: 1.25, tall: true, spread: 1.0 },
++  { toks: ["pillar", "column", "obelisk", "totem"], s: 1.6, tall: true, spread: 1.05 },
++  { toks: ["statue"], s: 1.5, tall: true, spread: 1.05 },
++  // real-world critters (server ANIMAL_HINTS family)
++  { toks: ["ant"], s: 0.18 }, { toks: ["bee"], s: 0.2 }, { toks: ["butterfly"], s: 0.22 },
++  { toks: ["spider"], s: 0.3 }, { toks: ["mouse"], s: 0.3 },
++  { toks: ["frog", "toad"], s: 0.35 }, { toks: ["scorpion"], s: 0.35 },
++  { toks: ["rat"], s: 0.4 }, { toks: ["crab"], s: 0.4 }, { toks: ["bat"], s: 0.4 }, { toks: ["squirrel"], s: 0.4 },
++  { toks: ["fish"], s: 0.45 }, { toks: ["rabbit", "bunny"], s: 0.45 }, { toks: ["lizard"], s: 0.45 },
++  { toks: ["bird", "crow", "duck", "chicken", "parrot", "hawk", "owl"], s: 0.5 }, { toks: ["cat"], s: 0.5 },
++  { toks: ["snake", "serpent"], s: 0.55 }, { toks: ["turtle"], s: 0.55 },
++  { toks: ["dog"], s: 0.6 }, { toks: ["fox"], s: 0.6 }, { toks: ["penguin"], s: 0.6 },
++  { toks: ["pig"], s: 0.65 }, { toks: ["goat"], s: 0.7 },
++  { toks: ["hound"], s: 0.8 }, { toks: ["sheep"], s: 0.8 },
++  { toks: ["wolf"], s: 0.85 }, { toks: ["deer"], s: 0.95 },
++  { toks: ["cow"], s: 1.1 }, { toks: ["lion"], s: 1.1 }, { toks: ["horse"], s: 1.15 }, { toks: ["tiger"], s: 1.15 },
++  { toks: ["bear"], s: 1.25 }, { toks: ["shark"], s: 1.3 },
++  { toks: ["beast", "critter", "pet", "animal"], s: 0.7 },
++  // fantasy creatures (server CREATURE_HINTS family)
++  { toks: ["pixie", "fairy"], s: 0.4 }, { toks: ["imp"], s: 0.55 }, { toks: ["slime"], s: 0.6 },
++  { toks: ["goblin"], s: 0.75 },
++  { toks: ["skeleton", "zombie", "orc", "ghost", "wraith", "demon", "mermaid", "unicorn", "lich"], s: 1.0 },
++  { toks: ["monster"], s: 1.3 },
++  { toks: ["ogre"], s: 1.45 }, { toks: ["minotaur"], s: 1.4 }, { toks: ["yeti"], s: 1.4 },
++  { toks: ["troll"], s: 1.5 }, { toks: ["basilisk"], s: 1.5 }, { toks: ["griffin"], s: 1.5 },
++  { toks: ["golem"], s: 1.6 }, { toks: ["cyclops"], s: 1.6 }, { toks: ["phoenix"], s: 1.6 },
++  { toks: ["hydra"], s: 1.9 }, { toks: ["dragon"], s: 2.0 }, { toks: ["kraken"], s: 2.2 },
++  // ground nature that is not tall
++  { toks: ["bush", "shrub"], s: 0.7 }, { toks: ["mushroom"], s: 0.5 },
++  { toks: ["flower"], s: 0.45 }, { toks: ["boulder"], s: 1.1 }, { toks: ["rock"], s: 0.8 },
++];
++// fallback when no name token matches: the tile's own taxonomy home
++const KIND_SUB_FALLBACK = { animals: 0.6, creatures: 1.1, characters: 1.0, natural: 1.0 };
++const PRESENCE_MIN_PX = 10;    // below this tile size a trunk/canopy split is mush (WORLD/overview): kinds still scale, tall things draw whole
++const PRESENCE_TRUNK = 0.42;   // bottom fraction of a tall sprite that stays on the ground layer
++const PRESENCE_SPREAD = 1.45;  // default canopy width multiplier (a crown is wider than its trunk)
++const _kindCache = {};
++function kindDef(tid) {
++  if (tid == null) return null;
++  const d = tileDefById(tid);
++  if (d) return d;
++  if (typeof customById !== "undefined" && customById[tid]) return customById[tid];
++  if (typeof palette !== "undefined") { const p = palette.find(t => t.id === tid); if (p) return p; }
++  return null;
++}
++function kindInfo(tid) {
++  const def = kindDef(tid);
++  const name = def ? String(def.display || def.name || "") : "";
++  const key = tid + "|" + name;
++  if (_kindCache[key]) return _kindCache[key];
++  const toks = new Set(name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
++  let scale = null, tall = false, spread = PRESENCE_SPREAD;
++  for (const r of KIND_RULES) {
++    if (r.toks.some(t => toks.has(t))) { scale = r.s; tall = !!r.tall; if (r.spread) spread = r.spread; break; }
++  }
++  if (scale == null) {
++    const sub = def && def.subcategory ? String(def.subcategory).toLowerCase() : "";
++    if (sub && KIND_SUB_FALLBACK[sub] != null) scale = KIND_SUB_FALLBACK[sub];
++    else if (def && def.preset === "character") scale = 1.0;
++    else scale = 1.0;   // a person-shaped unknown stands hero-size until Lloyd's table says otherwise
++  }
++  // Lloyd's word: a GIANT spider is explicitly giant — the modifier is
++  // part of the kind, not a garnish. Tiny/baby shrink the same way.
++  if (toks.has("giant")) scale = Math.max(scale * 3, 1.5);
++  else if (toks.has("tiny")) scale *= 0.5;
++  else if (toks.has("baby") || toks.has("young")) scale *= 0.6;
++  scale = Math.min(3, Math.max(0.15, scale));
++  return (_kindCache[key] = { scale, tall, spread });
++}
++function kindScale(tid) { return kindInfo(tid).scale; }
++function kindTall(tid) {
++  // a kind the table calls tall, or a tile whose own height data says so
++  return kindInfo(tid).tall || tileHt(tid) >= 1;
++}
++// the draw size of a placed instance: an explicit build size (set on
++// purpose in the inspector) wins; otherwise the kind table speaks.
++function objDrawSize(c) {
++  const a = objA(c);
++  if (a.size && +a.size !== 1) return objSize(c);
++  return kindScale(objTid(c));
++}
++// walkers (patrol NPCs): their patrol size wins when it was set on
++// purpose; Melody's record is hers alone — her size path is untouched.
++function walkerDrawScale(n) {
++  if (n.melody) return n.size || 1.0;
++  return (n.size && n.size !== 1) ? n.size : kindScale(n.tile_id);
++}
++// standing folks (npcsReal): no size exists on their records — the kind
++// table is the only voice. Melody's standing figure is untouched.
++function folkDrawScale(n) {
++  return (n.melody || n.id === "melody_prime") ? 1 : kindScale(n.tile_id);
++}
++// the PC: his flagged build size wins when set on purpose; otherwise he
++// is the size of what he IS (a humanoid hero = the 1.0 reference).
++function heroDrawScale(tid) {
++  if (playHeroSize && playHeroSize !== 1) return playHeroSize;
++  return tid != null ? kindScale(tid) : 1;
++}
++// Stage 7: tall geometry — pure math, feet-anchored (bottom-center of the
++// tile) exactly like every other draw in the renderer, so the base, the
++// canopy and the shadow stay registered to the same anchor at any zoom.
++// syFrac/shFrac are SOURCE fractions of the sprite (top = canopy).
++function tallParts(px, py, tp, sz, spread) {
++  const dw = tp * sz, dh = tp * sz, bottom = py + tp;
++  const baseH = dh * PRESENCE_TRUNK, canH = dh - baseH;
++  const canW = dw * (spread || PRESENCE_SPREAD);
++  return {
++    shadow: { cx: px + tp / 2 + tp * 0.16, cy: bottom - tp * 0.05, rx: dw * 0.52, ry: tp * 0.16 },
++    base:   { dx: px + (tp - dw) / 2, dy: bottom - baseH, dw, dh: baseH, syFrac: 1 - PRESENCE_TRUNK, shFrac: PRESENCE_TRUNK },
++    canopy: { dx: px + tp / 2 - canW / 2, dy: bottom - baseH - canH, dw: canW, dh: canH, syFrac: 0, shFrac: 1 - PRESENCE_TRUNK },
++  };
++}
++function drawTallSlice(g, im, part) {
++  const iw = im.naturalWidth || im.width, ih = im.naturalHeight || im.height;
++  if (!iw || !ih) return;
++  g.drawImage(im, 0, ih * part.syFrac, iw, ih * part.shFrac, part.dx, part.dy, part.dw, part.dh);
++}
++function drawSoftShadow(g, cx, cy, rx, ry, alpha) {
++  // a soft blob: a radial gradient squashed into an ellipse, fading to
++  // nothing at the rim — not the hard 0.30 disc ordinary objects keep.
++  if (!(rx > 0) || !(ry > 0)) return;
++  const a = alpha == null ? 0.34 : alpha;
++  g.save();
++  g.translate(cx, cy); g.scale(1, ry / rx);
++  const gr = g.createRadialGradient(0, 0, 0, 0, 0, rx);
++  gr.addColorStop(0, "rgba(0,0,0," + a + ")");
++  gr.addColorStop(0.7, "rgba(0,0,0," + (a * 0.55).toFixed(3) + ")");
++  gr.addColorStop(1, "rgba(0,0,0,0)");
++  g.fillStyle = gr;
++  g.beginPath(); g.arc(0, 0, rx, 0, Math.PI * 2); g.fill();
++  g.restore();
++}
+ let _heroesCache = null;
+ function invalidateHeroes() { _heroesCache = null; }  // v5.41: call whenever the objects grid changes
+ function flagHeroes() {
+@@ -7943,7 +8090,7 @@ function paintLens() {
+       for (let x = win.x0; x <= win.x1; x++) {
+         const cell = row[x], id = objTid(cell); if (id == null) continue;
+         if (playMode && walkingAnchors.has(x + "," + y)) continue;
+-        const p = lensCellXY(x, y, win, ox, oy), size = objSize(cell), im = tileFrameImage(id);
++        const p = lensCellXY(x, y, win, ox, oy), size = objDrawSize(cell), im = tileFrameImage(id);
+         if (im) {
+           c.fillStyle = "rgba(0,0,0,.30)"; c.beginPath();
+           c.ellipse(p.x + S / 2, p.y + S * .88, S * .34 * size, S * .13 * size, 0, 0, Math.PI * 2); c.fill();
+@@ -7971,15 +8118,17 @@ function paintLens() {
+     };
+     if (playMode && hero) {
+       const pcId = playHeroTid != null ? playHeroTid : primaryHeroTile();
+-      drawPerson(hero.x, hero.y, pcId, "idle", "down", false, playHeroSize,
++      drawPerson(hero.x, hero.y, pcId, "idle", "down", false, heroDrawScale(pcId),
+         pcId != null ? tileFrameImage(pcId) : null);
+     }
+     npcsReal.forEach(n => {
+       if (playMode && walkingAnchors.has(n.x + "," + n.y)) return;
+-      drawPerson(n.x, n.y, n.tile_id, "idle", "down", !!n.melody);
++      // Stage 7 (§16.3): folks read at their kind size in the lens too
++      // (folkDrawScale keeps Melody at her own 1).
++      drawPerson(n.x, n.y, n.tile_id, "idle", "down", !!n.melody, folkDrawScale(n));
+     });
+     if (playMode) npcs.forEach(n => drawPerson(n.x, n.y, n.tile_id,
+-      "idle", rigDirFor(n), !!n.melody));
++      "idle", rigDirFor(n), !!n.melody, n.melody ? undefined : walkerDrawScale(n)));
+     if (!playMode && stroke && stroke.cells) stroke.cells.forEach(cell => {
+       if (cell.x < win.x0 || cell.y < win.y0 || cell.x > win.x1 || cell.y > win.y1) return;
+       const p = lensCellXY(cell.x, cell.y, win, ox, oy);
+@@ -8517,8 +8666,11 @@ function render() {
+     const _hAct = heroActionFor(heroSwimming, heroInDeep, runMode, heroStepT ? performance.now() - heroStepT : -1);
+     const him = pcTid != null ? rigTileImage(pcTid, _hAct, rigDirFromFacing(playFacing), performance.now()) : null;
+     if (him) {
+-      // v5.29: the PC keeps his build size — a mouse hero stays mouse-sized
+-      const _hw = tilePx * playHeroSize, _hh = tilePx * playHeroSize;
++      // v5.29: the PC keeps his build size — a mouse hero stays mouse-sized.
++      // Stage 7 (§16.3): when no build size was set on purpose, the PC is
++      // the size of what he IS — heroDrawScale reads the kind table.
++      const _hsz = heroDrawScale(pcTid);
++      const _hw = tilePx * _hsz, _hh = tilePx * _hsz;
+       drawFxTile(ctx, pcTid, him, hx + (tilePx - _hw) / 2, hy + tilePx - _hh, _hw, _hh);
+     } else {
+       const cx = _hd.x * tilePx + tilePx / 2, cy = _hd.y * tilePx + tilePx / 2, r = tilePx * 0.32;
+@@ -8559,7 +8711,10 @@ function render() {
+     if (n.x < _nv.x0 || n.x > _nv.x1 || n.y < _nv.y0 || n.y > _nv.y1) return;
+     // v5.61.0: rig-aware — placed characters show their idle/down clip
+     const im = rigTileImage(n.tile_id, "idle", "down"); if (!im) return;
+-    drawFxTile(ctx, n.tile_id, im, n.x * tilePx, n.y * tilePx, tilePx, tilePx);
++    // Stage 7 (§16.3): a placed fellow is the size of what he IS — feet on
++    // his tile's ground line, like every other draw. Melody is exempt.
++    const _fsz = folkDrawScale(n), _fdw = tilePx * _fsz, _fdh = tilePx * _fsz;
++    drawFxTile(ctx, n.tile_id, im, n.x * tilePx + (tilePx - _fdw) / 2, n.y * tilePx + tilePx - _fdh, _fdw, _fdh);
+     if (!_labels) return;
+     ctx.font = `${Math.max(10, Math.round(tilePx * 0.26))}px sans-serif`;
+     const w = ctx.measureText(n.name).width, nx = n.x * tilePx + tilePx / 2 - w / 2 - 3;
+@@ -8624,6 +8779,7 @@ function render() {
+   // hero flags, insert roles, interactive + flavor badges.
+   const _fh = flagHeroes();   // hero-flagged instances, scan order
+   const _pcKey = (_fh.length && playMode) ? _fh[0].x + "," + _fh[0].y : null;
++  const _canopies = [];   // Stage 7 (§16.3): tall instances met in scan order; their tops draw in the above-hero pass below
+   const ov = visibleTiles();   // v5.41: cull off-screen cells
+   for (let y = ov.y0; y <= ov.y1; y++) for (let x = ov.x0; x <= ov.x1; x++) {
+     const ocell = objects[y][x];
+@@ -8635,18 +8791,31 @@ function render() {
+       else if (primaryHeroTile() != null && oid === primaryHeroTile()) continue;  // v5.29: designated hero walks himself too
+       if (walkingAnchors.has(x + "," + y)) continue;   // v5.0: he's walking his patrol — the npc draws him, no twin at the anchor
+     }
+-    const sz = objSize(ocell);
++    const sz = objDrawSize(ocell);   // Stage 7 (§16.3): the kind's presence — an explicit build size still wins
+     const oim = tileFrameImage(oid);   // v3.0: custom tiles work as objects too
+     if (oim) {
+-      ctx.fillStyle = "rgba(0,0,0,0.30)";   // v3.1: shadow under art objects
+-      ctx.beginPath();
+-      ctx.ellipse(x * tilePx + tilePx / 2, y * tilePx + tilePx * 0.88,
+-                  tilePx * 0.34 * sz, tilePx * 0.13 * sz, 0, 0, Math.PI * 2);
+-      ctx.fill();
+-      // v5.29: scale about the cell's bottom-center — big things grow up,
+-      // small things shrink to the ground
+-      const _w = tilePx * sz, _h = tilePx * sz;
+-      drawFxTile(ctx, oid, oim, x * tilePx + (tilePx - _w) / 2, y * tilePx + tilePx - _h, _w, _h);
++      // Stage 7 (§16.3): a tall kind draws in two parts — soft shadow +
++      // trunk here on the ground pass, canopy deferred to the above-hero
++      // pass after this loop. FX/animated tall tiles keep today's whole
++      // draw (their motion is one image; slicing it is a follow-up).
++      const _tall = tilePx >= PRESENCE_MIN_PX && kindTall(oid) &&
++                    !tileFx(oid) && !(customById[oid] && customById[oid].anim);
++      if (_tall) {
++        const P = tallParts(x * tilePx, y * tilePx, tilePx, sz, kindInfo(oid).spread);
++        drawSoftShadow(ctx, P.shadow.cx, P.shadow.cy, P.shadow.rx, P.shadow.ry);
++        drawTallSlice(ctx, oim, P.base);
++        _canopies.push({ im: oim, P });
++      } else {
++        ctx.fillStyle = "rgba(0,0,0,0.30)";   // v3.1: shadow under art objects
++        ctx.beginPath();
++        ctx.ellipse(x * tilePx + tilePx / 2, y * tilePx + tilePx * 0.88,
++                    tilePx * 0.34 * sz, tilePx * 0.13 * sz, 0, 0, Math.PI * 2);
++        ctx.fill();
++        // v5.29: scale about the cell's bottom-center — big things grow up,
++        // small things shrink to the ground
++        const _w = tilePx * sz, _h = tilePx * sz;
++        drawFxTile(ctx, oid, oim, x * tilePx + (tilePx - _w) / 2, y * tilePx + tilePx - _h, _w, _h);
++      }
+     } else {
+       const cx = x * tilePx + tilePx / 2, cy = y * tilePx + tilePx / 2, r = tilePx * 0.28 * sz;
+       ctx.fillStyle = colorOf[oid] || "#fff";
+@@ -8678,6 +8847,13 @@ function render() {
+     else if (oa.role === "mentor") ctx.fillText("🛡", _bx + tilePx * 0.82, _by + tilePx * 0.80);
+     if (!oa.interactive) ctx.fillText("🚫", _bx + tilePx * 0.18, _by + tilePx * 0.80);
+   }
++  // Stage 7 (§16.3): the above-hero pass — the canopies of tall things,
++  // collected in scan order by the objects loop, draw AFTER the hero and
++  // every walker, so the hero passes UNDER a tree instead of over its
++  // crown. Scan order keeps southern canopies overlapping northern ones;
++  // the lighting + sight washes below still fall over the canopy (it is
++  // in the world, not above it). Climbing is a mechanic, not this stage.
++  for (const c of _canopies) drawTallSlice(ctx, c.im, c.P.canopy);
+   // v5.3: grid lines live in the base layer now — pre-rendered, not rebuilt.
+   // v3.1: fog/lighting — darkness over the map with a pool of light around
+   // the hero, so dungeons feel like dungeons.
+@@ -13317,7 +13493,7 @@ function drawNpc(n) {
+     return;
+   }
+   if (!im) return;
+-  const sz = n.size || 1.0;   // v5.29: walkers keep their build size
++  const sz = walkerDrawScale(n);   // v5.29: walkers keep their build size — Stage 7 (§16.3): else the kind table sizes him
+   const dw = tilePx * sz, dh = tilePx * sz;
+   const dx = px + (tilePx - dw) / 2, dy = py + tilePx - dh;
+   ctx.fillStyle = "rgba(0,0,0,0.30)";
+diff --git a/tests/stage7_presence_client_test.js b/tests/stage7_presence_client_test.js
+new file mode 100644
+index 0000000..264a057
+--- /dev/null
++++ b/tests/stage7_presence_client_test.js
+@@ -0,0 +1,178 @@
++#!/usr/bin/env node
++// stage7_presence_client_test.js — Stage 7 (§16.3, Ball Room item 14):
++// presence / believable scale. Lloyd: creatures sized to what they are
++// vs the hero (a spider = spider-size; a giant spider = explicitly
++// giant); tall things draw as a ground base + an above-hero canopy +
++// a soft shadow, not floor paint. These tests pin the kind table's
++// integrity, the explicit-size-wins rule, Melody's exemption, the tall
++// geometry (registered parts, feet anchor), the three draw effects,
++// and the canopy pass ordering inside render().
++// Run: node stage7_presence_client_test.js
++const fs = require("fs");
++const path = require("path");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
++const core = fs.readFileSync(path.join(__dirname, "..", "crumbs_core.py"), "utf8");
++
++let PASS = 0, FAIL = 0;
++function check(name, cond, detail) {
++  if (cond) { PASS++; console.log("  ok: " + name); }
++  else { FAIL++; console.log("  FAIL: " + name + (detail ? " — " + detail : "")); }
++}
++function extract(name) {
++  let start = html.indexOf("async function " + name + "(");
++  if (start < 0) start = html.indexOf("function " + name + "(");
++  if (start < 0) throw new Error("not found: " + name);
++  let i = html.indexOf("{", start), depth = 0;
++  for (let j = i; j < html.length; j++) {
++    if (html[j] === "{") depth++;
++    else if (html[j] === "}") { depth--; if (!depth) return html.slice(start, j + 1); }
++  }
++  throw new Error("unbalanced braces in " + name);
++}
++function extractConst(name) {
++  const start = html.indexOf("const " + name + " =");
++  if (start < 0) throw new Error("const not found: " + name);
++  const end = html.indexOf(";", start);
++  return html.slice(start, end + 1);
++}
++
++// ---- build the sandbox: real presence code over stubbed tile registries --
++const src = [
++  extractConst("KIND_RULES"), extractConst("KIND_SUB_FALLBACK"),
++  extractConst("PRESENCE_MIN_PX"), extractConst("PRESENCE_TRUNK"), extractConst("PRESENCE_SPREAD"),
++  "const _kindCache = {};",
++  "let spriteTiles = [], customTiles = [], palette = [];",
++  "const customById = {};",
++  "let playHeroSize = 1.0;",
++  extract("tileDefById"), extract("tileHt"),
++  extract("objTid"), extract("objA"), extract("objSize"),
++  extract("kindDef"), extract("kindInfo"), extract("kindScale"), extract("kindTall"),
++  extract("objDrawSize"), extract("walkerDrawScale"), extract("folkDrawScale"), extract("heroDrawScale"),
++  extract("tallParts"), extract("drawTallSlice"), extract("drawSoftShadow"),
++  "({ kindInfo, kindScale, kindTall, objDrawSize, walkerDrawScale, folkDrawScale, heroDrawScale,",
++  "   tallParts, drawTallSlice, drawSoftShadow, KIND_RULES, PRESENCE_TRUNK,",
++  "   spriteTiles, customTiles, palette, customById, _kindCache,",
++  "   setHeroSize: v => { playHeroSize = v; } })",
++].join("\n");
++const S = eval(src);
++function def(id, name, extra) {
++  const d = Object.assign({ id, name }, extra || {});
++  S.customTiles.push(d); S.customById[id] = d;
++  Object.keys(S._kindCache).forEach(k => delete S._kindCache[k]);
++  return d;
++}
++
++console.log("== the table: every known kind resolves a scale ==");
++function hintTokens(listName) {
++  const m = core.match(new RegExp(listName + " = \\[([^\\]]*)\\]"));
++  return [...m[1].matchAll(/"([^"]+)"/g)].map(x => x[1]);
++}
++let _tid = 1000;
++for (const [list, sub] of [["ANIMAL_HINTS", "animals"], ["CREATURE_HINTS", "creatures"]]) {
++  for (const tok of hintTokens(list)) {
++    def(_tid, tok[0].toUpperCase() + tok.slice(1), { subcategory: sub, preset: "character" });
++    const s = S.kindScale(_tid);
++    check(list + " '" + tok + "' resolves", typeof s === "number" && s >= 0.15 && s <= 3, "got " + s);
++    _tid++;
++  }
++}
++
++console.log("== marquee sizes (Lloyd's examples first) ==");
++def(1, "Spider");            check("a spider is spider-size", S.kindScale(1) === 0.3, "got " + S.kindScale(1));
++def(2, "Giant Spider");      check("a GIANT spider is explicitly giant (> hero)", S.kindScale(2) === 1.5, "got " + S.kindScale(2));
++def(3, "Tiny Spider");       check("a tiny spider shrinks below spider-size", S.kindScale(3) < S.kindScale(1), "got " + S.kindScale(3));
++def(4, "Hood Hero");         check("the hero reference is 1.0", S.kindScale(4) === 1.0, "got " + S.kindScale(4));
++def(5, "Village Guard", { subcategory: "characters", preset: "character" });
++check("a humanoid fellow is hero-size", S.kindScale(5) === 1.0, "got " + S.kindScale(5));
++def(6, "Dragon");            check("a dragon towers", S.kindScale(6) === 2.0, "got " + S.kindScale(6));
++def(7, "Horse");             check("a horse stands taller than the hero", S.kindScale(7) === 1.15, "got " + S.kindScale(7));
++def(8, "Pixie");             check("a pixie is small", S.kindScale(8) === 0.4, "got " + S.kindScale(8));
++def(9, "Nameless Blob");     check("an unknown kind defaults to hero-size (never invisible, never huge)", S.kindScale(9) === 1.0, "got " + S.kindScale(9));
++def(10, "Mystery Wuzzle", { subcategory: "animals" });
++check("an unlisted animal falls back by taxonomy, not to 1.0", S.kindScale(10) === 0.6, "got " + S.kindScale(10));
++
++console.log("== explicit size wins; the table is only the default ==");
++def(20, "Spider");
++check("instance with no size takes the kind scale", S.objDrawSize({ tid: 20 }) === 0.3);
++check("bare-int cell takes the kind scale", S.objDrawSize(20) === 0.3);
++check("a hand-set build size beats the table", S.objDrawSize({ tid: 20, size: 2 }) === 2);
++check("walker: unset patrol size takes the kind scale", S.walkerDrawScale({ tile_id: 20, size: 1 }) === 0.3);
++check("walker: a set patrol size wins", S.walkerDrawScale({ tile_id: 20, size: 0.9 }) === 0.9);
++check("hero: unset build size reads his kind", S.heroDrawScale(20) === 0.3);
++S.setHeroSize(0.5);
++check("hero: a set build size wins over his kind", S.heroDrawScale(20) === 0.5);
++S.setHeroSize(1.0);
++def(21, "Knight", { subcategory: "characters", preset: "character" });
++check("hero: a humanoid PC is the 1.0 reference", S.heroDrawScale(21) === 1.0);
++
++console.log("== Melody is exempt — her rendering is hers alone ==");
++check("walker: Melody keeps her record's size path", S.walkerDrawScale({ tile_id: 20, melody: true, size: 1.3 }) === 1.3);
++check("walker: Melody with no size is 1 (as before Stage 7)", S.walkerDrawScale({ tile_id: 20, melody: true }) === 1.0);
++check("folk: her standing figure is untouched even on a spider tile", S.folkDrawScale({ tile_id: 20, id: "melody_prime" }) === 1);
++check("folk: a normal fellow on a spider tile is spider-size", S.folkDrawScale({ tile_id: 20, id: "npc_7" }) === 0.3);
++check("her true-form draw is byte-untouched", html.includes("const sw2 = tilePx * 1.15"));
++
++console.log("== tall kinds: base + canopy + soft shadow ==");
++def(30, "Oak Tree");
++check("a tree is tall", S.kindTall(30) === true);
++check("a tree stands taller than the hero", S.kindScale(30) === 1.8, "got " + S.kindScale(30));
++def(31, "Cactus");
++check("a cactus is tall but grows no crown (spread 1)", S.kindTall(31) === true && S.kindInfo(31).spread === 1);
++def(32, "Stone Block", { height: 2 });
++check("a tile whose own height data says tall is tall", S.kindTall(32) === true);
++def(33, "Grass Patch", { subcategory: "natural" });
++check("grass is not tall", S.kindTall(33) === false);
++
++const P = S.tallParts(100, 200, 32, 1.8, undefined);
++check("three parts: shadow, base, canopy", !!P.shadow && !!P.base && !!P.canopy);
++check("feet anchor: the base bottom IS the tile's ground line", Math.abs(P.base.dy + P.base.dh - (200 + 32)) < 1e-9);
++check("parts register: canopy bottom meets base top exactly", Math.abs(P.canopy.dy + P.canopy.dh - P.base.dy) < 1e-9);
++check("the canopy is wider than the trunk", P.canopy.dw > P.base.dw, P.canopy.dw + " vs " + P.base.dw);
++check("the canopy centers on the tile's axis", Math.abs((P.canopy.dx + P.canopy.dw / 2) - (100 + 16)) < 1e-9);
++check("source slices partition the sprite (no gap, no overlap)",
++  P.canopy.syFrac === 0 && Math.abs(P.canopy.shFrac - (1 - S.PRESENCE_TRUNK)) < 1e-9 &&
++  Math.abs(P.base.syFrac - P.canopy.shFrac) < 1e-9 && Math.abs(P.base.shFrac - S.PRESENCE_TRUNK) < 1e-9);
++check("the shadow falls south-east of the trunk (NW light, as the height shadows)", P.shadow.cx > 100 + 16 && P.shadow.ry < P.shadow.rx);
++const Pc = S.tallParts(0, 0, 32, 1.25, S.kindInfo(31).spread);
++check("cactus: canopy slice is exactly trunk width (spread 1)", Math.abs(Pc.canopy.dw - Pc.base.dw) < 1e-9);
++
++// the three observable draw effects, on a recording stub ctx
++const calls = [];
++const gim = { naturalWidth: 100, naturalHeight: 200 };
++const gstub = { drawImage: (...a) => calls.push(a) };
++S.drawTallSlice(gstub, gim, P.base);
++S.drawTallSlice(gstub, gim, P.canopy);
++check("base slice draws the sprite's BOTTOM source rows", calls.length === 2 &&
++  calls[0][2] === 200 * P.base.syFrac && calls[0][4] === 200 * P.base.shFrac && calls[0][5] === P.base.dx);
++check("canopy slice draws the sprite's TOP source rows", calls[1][2] === 0 && calls[1][4] === 200 * P.canopy.shFrac);
++let stops = [], scaled = null;
++const sstub = {
++  save() {}, restore() {}, translate() {}, beginPath() {}, arc() {}, fill() {},
++  scale(x, y) { scaled = [x, y]; },
++  createRadialGradient() { return { addColorStop: (o, c) => stops.push([o, c]) }; },
++};
++S.drawSoftShadow(sstub, 50, 60, 20, 8);
++check("the shadow is a gradient that fades to nothing at the rim (soft, not a disc)",
++  stops.length === 3 && stops[0][1] === "rgba(0,0,0,0.34)" && stops[2][1] === "rgba(0,0,0,0)", JSON.stringify(stops));
++check("the gradient is squashed into an ellipse", scaled && scaled[0] === 1 && Math.abs(scaled[1] - 8 / 20) < 1e-9);
++
++console.log("== wiring in render() ==");
++check("the objects loop draws at the kind's presence size", /const sz = objDrawSize\(ocell\)/.test(html));
++check("the small lens reads the same presence size", /size = objDrawSize\(cell\)/.test(html));
++check("walkers size through walkerDrawScale", /const sz = walkerDrawScale\(n\)/.test(html));
++check("standing folks size through folkDrawScale", /const _fsz = folkDrawScale\(n\)/.test(html));
++check("the hero sizes through heroDrawScale", /const _hsz = heroDrawScale\(pcTid\)/.test(html));
++check("tall instances split in the objects loop (soft shadow + base + deferred canopy)",
++  /drawSoftShadow\(ctx, P\.shadow\.cx/.test(html) && /drawTallSlice\(ctx, oim, P\.base\)/.test(html) && /_canopies\.push/.test(html));
++check("the split is gated on readable tile size (WORLD keeps kind scale, loses the split)",
++  /tilePx >= PRESENCE_MIN_PX && kindTall\(oid\)/.test(html) && !/tilePx/.test(extract("objDrawSize")));
++const iHero = html.indexOf("hero marker in play mode");
++const iObj = html.indexOf("object markers — v5.29");
++const iCan = html.indexOf("for (const c of _canopies) drawTallSlice");
++const iLoc = html.indexOf("drawLocatorStage()");
++check("the canopy pass lands after the hero AND the objects loop", iCan > iHero && iCan > iObj, iHero + "/" + iObj + "/" + iCan);
++check("the canopy pass lands before the locator/shrine/waypoint family", iCan > 0 && iCan < iLoc);
++check("world_life's adjacency survives: ring then compass, still paired", /drawWaypointRing\(\);\s*updateCompass\(\);/.test(html));
++
++console.log("\nstage7_presence_client_test: " + PASS + " passed, " + FAIL + " failed");
++process.exit(FAIL ? 1 : 0);
+diff --git a/tests/world_lens_test.js b/tests/world_lens_test.js
+index 5bd97f6..0348574 100644
+--- a/tests/world_lens_test.js
++++ b/tests/world_lens_test.js
+@@ -51,7 +51,7 @@ check("lens work is attached to render()", /paintLens\(\);\s*\/\/ v6\.1/.test(ht
+ check("render queue remains the only lens scheduler", !/setInterval|setTimeout|requestAnimationFrame/.test(paint));
+ check("lens failure is isolated from the main renderer", /catch \(err\)[\s\S]*worldLens\.on = false[\s\S]*lens unavailable/.test(paint));
+ check("lens detail is fixed at 20px in v1", /worldLens\.px = 20; \/\/ fixed readable detail in v1/.test(html));
+-check("hero renders at its selected size in the lens", /drawPerson\(hero\.x, hero\.y,[\s\S]*playHeroSize/.test(paint));
++check("hero renders at its selected size in the lens (via heroDrawScale, §16.3 Stage 7)", /drawPerson\(hero\.x, hero\.y,[\s\S]*?heroDrawScale\(pcId\)/.test(paint));
+ check("lens position and size persist per device", /crumbs_world_lens/.test(html) && /localStorage\.setItem\(WORLD_LENS_PREF_KEY/.test(html));
+ check("build focus follows hero/selection, never the pointer (§17 item 15)", !/worldLens\.pointer/.test(html) && /function updateWorldLensFocus/.test(html));
+ check("lens passes Ctrl-wheel through to the main zoom handler", /panel\.addEventListener\("wheel", onCanvasWheel/.test(html));
+diff --git a/tests/zoom_invariant_test.js b/tests/zoom_invariant_test.js
+index 16394f8..dc21ed6 100644
+--- a/tests/zoom_invariant_test.js
++++ b/tests/zoom_invariant_test.js
+@@ -120,8 +120,9 @@ check("hero anchors at the drawn (gliding) position * tilePx",
+   /const hx = _hd\.x \* tilePx, hy = _hd\.y \* tilePx/.test(html));
+ check("hero draw position comes from heroDrawPos (the glide)",
+   /const _hd = heroDrawPos\(performance\.now\(\)\)/.test(html));
+-check("hero sprite keeps build size relative to tilePx",
+-  /const _hw = tilePx \* playHeroSize, _hh = tilePx \* playHeroSize/.test(html));
++check("hero sprite keeps build size relative to tilePx (via heroDrawScale, §16.3 Stage 7)",
++  /const _hsz = heroDrawScale\(pcTid\);[\s\S]{0,80}const _hw = tilePx \* _hsz, _hh = tilePx \* _hsz/.test(html) &&
++  /function heroDrawScale\(tid\) \{\s*if \(playHeroSize && playHeroSize !== 1\) return playHeroSize/.test(html));
+ 
+ console.log("== v5.51.2 page-zoom hint (stub window) ==");
+ const pzDriver = `

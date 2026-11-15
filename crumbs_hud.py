@@ -9013,7 +9013,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         try:
             super().handle_one_request()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
         except Exception as exc:
             row = _record_runtime_error(getattr(self, "command", "?"),

@@ -1,0 +1,48 @@
+# v1.9: lets Replit (or any cloud host) run the HUD with one click.
+# Import this repo into Replit and it starts by itself — no downloads.
+# Player data currently lives on the server filesystem. Run in the persistent
+# workspace; do not configure a Cloud Run deployment until the app uses a
+# durable data store. The deployment stanza is intentionally omitted.
+run = "CRUMBS_TESTER_SHELL=1 ./ops.sh boot"
+modules = ["python-3.12", "web", "bash"]
+
+[nix]
+channel = "stable-25_05"
+packages = ["freetype", "lcms2", "libimagequant", "libjpeg", "libtiff", "libwebp", "libxcrypt", "openjpeg", "tcl", "tk", "zlib", "got"]
+
+[workflows]
+runButton = "Project"
+
+[[workflows.workflow]]
+name = "Project"
+mode = "sequential"
+author = "agent"
+
+[[workflows.workflow.tasks]]
+task = "shell.exec"
+args = "CRUMBS_TESTER_SHELL=1 ./ops.sh boot"
+waitForPort = 5000
+
+[workflows.workflow.metadata]
+outputType = "webview"
+
+[[workflows.workflow]]
+name = "update"
+mode = "sequential"
+author = 65697835
+
+[[workflows.workflow.tasks]]
+task = "shell.exec"
+args = "./ops.sh update"
+
+[[ports]]
+localPort = 5000
+externalPort = 5000
+
+[[ports]]
+localPort = 8778
+externalPort = 3000
+exposeLocalhost = true
+
+[objectStorage]
+defaultBucketID = "replit-objstore-3954851f-4cf0-4549-a1fd-6b0156020c98"

@@ -1,0 +1,576 @@
+diff --git a/FUNCTION_BOOK_ADDENDUM.md b/FUNCTION_BOOK_ADDENDUM.md
+index 3dedaef..c4cc391 100644
+--- a/FUNCTION_BOOK_ADDENDUM.md
++++ b/FUNCTION_BOOK_ADDENDUM.md
+@@ -24,4 +24,6 @@ Rules unchanged: no hold-to-magnify scope, no auto-hide HUD (P / button / View m
+ | Presence — kind scale table (Stage 7, §16.3 / Ball Room item 14) — one data table owns how big a kind IS relative to the hero (hero = 1.0): whole-name-token rows (insects ≪ hero, humanoids ≈ hero, dragons/golems > hero), a "giant" name modifier that guarantees > hero (max(×3, 1.5); tiny ×0.5, baby ×0.6), taxonomy fallbacks for unlisted kinds (animals 0.6, creatures 1.1), unknown = 1.0. An explicit per-instance build size (≠ 1) still wins everywhere — the table is the default for everything never hand-sized. Applies to placed instances, patrol walkers, standing folks, and the PC (a humanoid hero stays the 1.0 reference; a spider hero is spider-size unless his build size was set on purpose). Melody is exempt — every one of her draw paths is untouched. Adding a species = adding a row | `KIND_RULES`, `KIND_SUB_FALLBACK`, `kindInfo`, `kindScale`, `objDrawSize`, `walkerDrawScale`, `folkDrawScale`, `heroDrawScale` | `stage7_presence_client_test.js` |
+ | Tall things in two parts (Stage 7, §16.3 / item 14) — a tall kind (tree family, cactus, pillar/column/obelisk/totem, statue — or any tile whose own height data says tall) placed as an object draws its bottom 42% (the trunk) on the ground pass with a soft gradient shadow offset south-east, and its top slice in an above-hero canopy pass after the objects loop (scan order preserved), so the hero walks UNDER a crown. Parts are pure geometry from the same feet-anchor (bottom-center) math as every other draw, so they stay registered at any zoom/glide. Below `PRESENCE_MIN_PX` (10px tiles — WORLD/overview) the split stands down and tall things draw whole at kind scale; FX/animated tall tiles also draw whole (their motion is one image — slicing is a follow-up). The small lens applies kind scale but never splits. Climbing is a mechanic, not this stage | `kindTall`, `tallParts`, `drawTallSlice`, `drawSoftShadow`, `PRESENCE_MIN_PX`, `PRESENCE_TRUNK`, `PRESENCE_SPREAD` | `stage7_presence_client_test.js` |
+ 
++| Starter roster — creation-time hero pick (Stage 8, Ball Room item 22, Lloyd's ruling) — the Create-a-World wizard's step 2 offers ~10 starter creatures (real Starter-pack character tiles only; species without art are not faked in) plus an Import card riding the existing `/api/custom-tiles` import (preset "character" — the picture becomes a tile in the player's own vault). The pick rides `/api/maps/create` as `hero_tile` and is stamped into the new world's rules as `hero_tiles[0]` (+ legacy mirror) in BOTH create paths, sanitized by the same `_valid_hero_list` as `/api/rules`; a missing/invalid pick never fails creation — the world starts heroless (gold circle) exactly as before. Creation-time only: existing worlds and the editor's mid-game designation are untouched, and because the pick IS the ordinary designation, Stage 7's kind table sizes it with no special-casing (spider hero = 0.3). Rows with `starter:false` are reserved (e.g. to sell later): they ship in the data, are never offered, and no commerce mechanics exist yet. Adding a creature later = adding a row | `STARTER_ROSTER`, `starterRosterOffered`, `starterRosterEntry`, `shellCreatePaintHeroes`, `shellCreateImportHero`, `shellCreateDo`, `/api/maps/create` (`hero_tile`), `/api/custom-tiles` | `stage8_roster_client_test.js`, `stage8_roster_test.py` |
++
+ Assumptions: shrine spacing is clamped to a third of the map diagonal (a full in-game day of walking exceeds any map); the engine `MAP_MAX` is still 500, so the 1100x1100 world needs that cap raised and performance-tested.
+diff --git a/crumbs_hud.py b/crumbs_hud.py
+index 4a6054d..2ff6688 100644
+--- a/crumbs_hud.py
++++ b/crumbs_hud.py
+@@ -159,7 +159,7 @@ except ImportError:
+     RECOVERY_UNSAFE = "RECOVERY_UNSAFE"
+ 
+ HOST, PORT = "127.0.0.1", int(os.environ.get("PORT", 8778))  # v1.9: $PORT for cloud hosts
+-APP_VERSION = "6.4.8"
++APP_VERSION = "6.4.9"
+ # v5.62: mobile launcher versions. The Android/iOS wrappers check
+ # /api/launcher-version on every launch and self-update when these bump.
+ # Set CRUMBS_LAUNCHER_APK_URL to the public URL of crumbs-world-launcher.apk
+@@ -13025,6 +13025,12 @@ class Handler(BaseHTTPRequestHandler):
+             if not isinstance(beginning, str) or (beginning != "blank" and beginning not in starter_sources):
+                 return self._send_json({"ok": False,
+                                         "error": "unknown beginning"}, 400)
++            # Stage 8: optional starter-roster hero pick — sanitized by the
++            # same _valid_hero_list the /api/rules endpoint uses. A missing
++            # or invalid pick never fails creation: the world just starts
++            # heroless, exactly as before.
++            hero_pick = _valid_hero_list([body.get("hero_tile")])
++            hero_tile = hero_pick[0] if hero_pick else None
+             if beginning != "blank":
+                 source = starter_sources[beginning]
+                 source_map = os.path.join(SCRIPT_DIR, "content", "maps", source + ".json")
+@@ -13047,6 +13053,12 @@ class Handler(BaseHTTPRequestHandler):
+                     meta.update({"kind": "overworld", "created": int(time.time()),
+                                  "modified": int(time.time()), "description": ""})
+                     starter_rules["meta"] = meta
++                    if hero_tile is not None:
++                        tweaks = starter_rules.get("tweaks")
++                        tweaks = dict(tweaks) if isinstance(tweaks, dict) else {}
++                        tweaks["hero_tiles"] = [hero_tile]
++                        tweaks["hero_tile"] = hero_tile
++                        starter_rules["tweaks"] = tweaks
+                     with open(target_map, "x", encoding="utf-8") as f:
+                         created_map = True
+                         json.dump(starter_data, f)
+@@ -13068,7 +13080,8 @@ class Handler(BaseHTTPRequestHandler):
+                 _log_event(f"created map {name} from {beginning}")
+                 return self._send_json({"ok": True, "file": name,
+                                         "width": w, "height": h, "kind": "overworld",
+-                                        "beginning": beginning})
++                                        "beginning": beginning,
++                                        "hero_tile": hero_tile})
+             try:
+                 # v5.61.0: Lloyd's call — starter maps default to 500x500.
+                 # Big worlds from the first tap.
+@@ -13086,9 +13099,13 @@ class Handler(BaseHTTPRequestHandler):
+             if not blank.save(_vpath(name), schema=SCHEMA_VERSION):
+                 return self._send_json({"ok": False,
+                                         "error": "cannot write"}, 500)
++            blank_tweaks = dict(DEFAULT_RULES)
++            if hero_tile is not None:
++                blank_tweaks["hero_tiles"] = [hero_tile]
++                blank_tweaks["hero_tile"] = hero_tile
+             try:
+                 with open(_rules_path(name), "w") as f:
+-                    json.dump(_stamp({"tweaks": dict(DEFAULT_RULES),
++                    json.dump(_stamp({"tweaks": blank_tweaks,
+                                       "meta": {"kind": kind,
+                                                "created": int(time.time()),
+                                                "modified": int(time.time()),
+@@ -13098,7 +13115,8 @@ class Handler(BaseHTTPRequestHandler):
+                                         "error": "cannot write rules"}, 500)
+             _log_event(f"created map {name} ({w}x{h}, {kind})")
+             return self._send_json({"ok": True, "file": name,
+-                                    "width": w, "height": h, "kind": kind})
++                                    "width": w, "height": h, "kind": kind,
++                                    "hero_tile": hero_tile})
+ 
+         if path == "/api/maps/meta":
+             # v5.6: author/description for a map (stored in its rules sidecar)
+diff --git a/docs/CHANGELOG.md b/docs/CHANGELOG.md
+index ff51d1a..973a789 100644
+--- a/docs/CHANGELOG.md
++++ b/docs/CHANGELOG.md
+@@ -3,6 +3,10 @@
+ All notable changes, newest first. Phone-verified means Lloyd ran it on
+ his iPhone; anything else is verified on desktop/server only.
+ 
++## v6.4.9 — 2026-10-23
++
++**Stage 8: the starter roster.** New worlds are no longer born heroless. World creation gains a **“Choose your hero”** step: pick from ten starters with real art — Knight, Wizard, Angel Warrior, Merfolk, Goblin, Orc Warrior, Skeleton, Hydra, Spider, Hound — **import your own picture** as your character (through the editor's own image import), or keep the Classic gold-circle hero. The pick is stamped as the world's hero designation at creation, so it is the PC by the game's own rules, and Stage 7's sizes compose for free: a Spider hero is spider-sized (0.30), a Hydra hero is 1.9. Red Guard and Treant ship in the roster data as **reserved** — present in the schema, never offered. Honest gaps, flagged rather than faked: there is no giant-spider, goat, or gargoyle art in the game yet, and no gendered human tiles — those rows join the roster the day their art lands. A missing or invalid pick can never fail creation; existing worlds are untouched. Verified: stage8 suites 32/32 (client) + 48/48 (server); full JS suite green; Python suites green.
++
+ ## v6.4.8 — 2026-10-23
+ 
+ **Stage 7: presence — believable scale (§16.3).** Things are now the size of what they are. A kind table gives every creature and object family a draw scale against the hero (hero = 1.0): a spider is 0.30, a cat 0.50, a goat 0.70, a wolf 0.85, a horse 1.15, a bear 1.25, a dragon 2.0 — with giant/tiny/baby name modifiers multiplying through, and any size hand-set in the builder still winning over the table, so existing hand-sized builds render exactly as before. Melody is exempt — her form and size are hers. **Tall things stand in two parts:** a tree (also cactus, pillars, statues, anything with height) draws its trunk on the ground and its canopy in a pass above the hero and walkers, widened like a crown, over a soft gradient shadow — walk under a tree and you pass beneath its canopy. Below map scale (WORLD, ~10px tiles) the split stands down and things draw whole, though their kind scale still applies. Two honest edges: a tree painted as a ground TILE is still floor paint this stage (only placed tree objects rise), and a hero whose build size was set to exactly 1.0 now reads as unset and takes his kind's size. Verified: stage7_presence_client_test 124/124; full JS suite green (two hero-size guards retargeted to the new size helper, intent unchanged).
+diff --git a/editor.html b/editor.html
+index 427899d..a6ae720 100644
+--- a/editor.html
++++ b/editor.html
+@@ -3726,6 +3726,35 @@ window.CRUMBS_TESTER_SHELL = ("%%TESTER_SHELL%%" === "1");
+   #shell-root .sh-begin-card .sh-pc-check {
+     margin-left: auto; color: #c9973f; font-size: 22px; font-weight: 700; flex: none;
+   }
++  /* Stage 8: the starter-roster hero pick on Create step 2 */
++  #shell-root .sh-hero-h {
++    font-size: 17px; font-weight: 700; color: #f3ead6; margin: 14px 0 2px;
++  }
++  #shell-root .sh-hero-grid {
++    display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 8px 0 12px;
++  }
++  #shell-root .sh-hero-card {
++    display: flex; flex-direction: column; align-items: center; gap: 2px;
++    padding: 10px 4px 8px; background: #26241f; border: 3px solid #c9973f;
++    border-radius: 12px; box-shadow: 0 0 0 1px #c9973f; color: #f3ead6;
++    cursor: pointer; min-height: 96px;
++  }
++  #shell-root .sh-hero-card[aria-pressed="false"] { opacity: .72; }
++  #shell-root .sh-hero-card img {
++    width: 40px; height: 40px; image-rendering: pixelated; pointer-events: none;
++  }
++  #shell-root .sh-hero-card .sh-hero-dot {
++    width: 40px; height: 40px; border-radius: 50%; background: #ffd75f;
++    border: 2px solid #000; pointer-events: none;
++  }
++  #shell-root .sh-hero-card .sh-hero-ico { font-size: 34px; line-height: 40px; pointer-events: none; }
++  #shell-root .sh-hero-card b { font-size: 14px; text-align: center; }
++  #shell-root .sh-hero-card small { font-size: 12px; color: #cfc6b0; text-align: center; }
++  html.sh-light #shell-root .sh-hero-h { color: #2b2517; }
++  html.sh-light #shell-root .sh-hero-card {
++    background: #fffdf8; border-color: #8a6520; box-shadow: 0 0 0 1px #8a6520; color: #2b2517;
++  }
++  html.sh-light #shell-root .sh-hero-card small { color: #5c5344; }
+   #shell-root .sh-world-line {
+     font-size: 16px; color: #f3ead6; text-align: center; margin: 10px 0 14px;
+   }
+@@ -21368,6 +21397,36 @@ var _createReturnTo = "home"; // "home" | "worlds"
+ var _createName = "";
+ var _createBeginning = "blank";
+ var _createEsc = null;
++// Stage 8 (Ball Room item 22, Lloyd's ruling): the starter roster. At
++// world creation the player picks one of these as their hero — the pick
++// becomes the world's hero_tiles[0] through the ordinary designation, so
++// the Stage 7 kind table sizes it (a spider hero is spider-sized).
++// Every row maps to a REAL character tile that exists in the shared
++// starter pack; species with no art yet (goat, gargoyle, giant spider,
++// gendered humans) are NOT faked in — add a row when the art lands.
++// starter:false rows are reserved (e.g. to sell later): they ship in the
++// data but are never offered at creation. Adding a creature = one row.
++const STARTER_ROSTER = [
++  { name: "Knight",        species: "Human",    tid: 70074, starter: true },
++  { name: "Wizard",        species: "Human",    tid: 70075, starter: true },
++  { name: "Angel Warrior", species: "Celestial", tid: 70076, starter: true },
++  { name: "Merfolk",       species: "Merfolk",  tid: 70081, starter: true },
++  { name: "Goblin",        species: "Goblin",   tid: 70068, starter: true },
++  { name: "Orc Warrior",   species: "Orc",      tid: 70069, starter: true },
++  { name: "Skeleton",      species: "Undead",   tid: 70073, starter: true },
++  { name: "Hydra",         species: "Hydra",    tid: 70071, starter: true },
++  { name: "Spider",        species: "Spider",   tid: 70064, starter: true },
++  { name: "Hound",         species: "Hound",    tid: 70063, starter: true },
++  { name: "Red Guard",     species: "Human",    tid: 70078, starter: false },
++  { name: "Treant",        species: "Treant",   tid: 70072, starter: false },
++];
++function starterRosterOffered() { return STARTER_ROSTER.filter(r => r.starter); }
++function starterRosterEntry(tid) {
++  for (const r of STARTER_ROSTER) if (r.tid === tid) return r;
++  return null;
++}
++var _createHero = null;      // Stage 8: roster/import tid picked at creation
++var _createHeroName = "";    // its display name (roster or imported tile)
+ var _createSugg = ["My First World", "Pixel Hollow", "The Quiet Dungeon", "Ember Isles", "Mossy Depths"];
+ var _createSuggIdx = 0;
+ function shellCreateEscName(s) {
+@@ -21440,6 +21499,7 @@ function shellShowCreate(returnTo) {
+   window.CrumbsShell.state.destination = "create";
+   _createName = _createSugg[_createSuggIdx % _createSugg.length];
+   _createBeginning = "blank";
++  _createHero = null; _createHeroName = "";   // Stage 8: no hero pick yet
+   shellShowCreateStep1();
+ }
+ function shellShowCreateStep2() {
+@@ -21456,6 +21516,10 @@ function shellShowCreateStep2() {
+     shellCreateBeginningCard("dungeon", "\uD83D\uDD25", "Ember Dungeon", "A shadowy maze of rooms and secrets.") +
+     shellCreateBeginningCard("maze", "\uD83E\uDDED", "Stone Maze", "A winding stone labyrinth to get lost in.") +
+     '</div>' +
++    '<h3 class="sh-hero-h">Choose your hero</h3>' +
++    '<p class="sh-sub">Optional \u2014 your pick walks this world as you, sized as what it is. No pick keeps the classic gold circle.</p>' +
++    '<div class="sh-hero-grid" role="group" aria-label="Choose your hero" id="sh-cr-heroes"></div>' +
++    '<input type="file" id="sh-cr-file" accept="image/*" hidden>' +
+     '<div class="sh-err" id="sh-cr-err" role="alert" hidden>' +
+       '<span class="sh-err-icon" aria-hidden="true">\u26A0</span><span></span></div>' +
+     '<button class="sh-btn-primary" id="sh-cr-make">Create World</button>' +
+@@ -21479,10 +21543,99 @@ function shellShowCreateStep2() {
+       });
+     };
+   });
++  shellCreatePaintHeroes();
++  $("sh-cr-file").addEventListener("change", function () {
++    var f = this.files && this.files[0];
++    this.value = "";
++    if (f) shellCreateImportHero(f);
++  });
+   $("sh-cr-make").onclick = shellCreateDo;
+   document.addEventListener("keydown", shellCreateKeys);
+   $("sh-cr-make").focus();
+ }
++// Stage 8: paint the hero pick — the Classic default (no pick), one card
++// per OFFERED roster row (reserved rows never render), and the import
++// card. Selection lives in _createHero/_createHeroName, so a re-paint
++// (after an import lands) keeps the pick.
++function shellCreatePaintHeroes() {
++  var grid = $("sh-cr-heroes");
++  if (!grid) return;
++  grid.innerHTML = "";
++  var mk = function (opts) {
++    var b = document.createElement("button");
++    b.type = "button";
++    b.className = "sh-hero-card";
++    b.setAttribute("aria-pressed", opts.selected ? "true" : "false");
++    b.setAttribute("aria-label", opts.label);
++    if (opts.img) {
++      var im = document.createElement("img");
++      im.src = opts.img; im.alt = "";
++      b.appendChild(im);
++    } else if (opts.dot) {
++      var d = document.createElement("span");
++      d.className = "sh-hero-dot"; d.setAttribute("aria-hidden", "true");
++      b.appendChild(d);
++    } else {
++      var s = document.createElement("span");
++      s.className = "sh-hero-ico"; s.setAttribute("aria-hidden", "true");
++      s.textContent = opts.icon || "";
++      b.appendChild(s);
++    }
++    var nm = document.createElement("b"); nm.textContent = opts.name; b.appendChild(nm);
++    var sp = document.createElement("small"); sp.textContent = opts.sub || ""; b.appendChild(sp);
++    b.onclick = opts.onclick;
++    grid.appendChild(b);
++  };
++  mk({ name: "Classic", sub: "Gold circle", dot: true, selected: _createHero == null,
++    label: "Classic hero, the gold circle" + (_createHero == null ? ", selected" : ""),
++    onclick: function () { _createHero = null; _createHeroName = ""; shellCreatePaintHeroes(); } });
++  starterRosterOffered().forEach(function (r) {
++    mk({ name: r.name, sub: r.species, img: "/api/thumb/" + r.tid + "?frame=0",
++      selected: _createHero === r.tid,
++      label: r.name + ", " + r.species + (_createHero === r.tid ? ", selected" : ""),
++      onclick: function () { _createHero = r.tid; _createHeroName = r.name; shellCreatePaintHeroes(); } });
++  });
++  var imported = _createHero != null && !starterRosterEntry(_createHero);
++  mk({ name: imported ? _createHeroName : "Import", sub: imported ? "Your own hero" : "Your own picture",
++    img: imported ? "/api/thumb/" + _createHero + "?frame=0" : null,
++    icon: imported ? null : "\uD83D\uDDBC\uFE0F",
++    selected: imported,
++    label: "Import your own hero picture" + (imported ? ", selected: " + _createHeroName : ""),
++    onclick: function () { var f = $("sh-cr-file"); if (f) f.click(); } });
++}
++// Stage 8: "import your own/main character" rides the editor's existing
++// custom-tile import (POST /api/custom-tiles, preset "character") — the
++// picture becomes a tile in the player's own vault and its id is the pick.
++// Any failure leaves the current pick untouched.
++async function shellCreateImportHero(file) {
++  var err = $("sh-cr-err");
++  var showErr = function (msg) {
++    if (!err) return;
++    err.hidden = false;
++    var span = err.querySelector("span:last-child");
++    if (span) span.textContent = msg;
++  };
++  try {
++    var dataUrl = await new Promise(function (res, rej) {
++      var rd = new FileReader();
++      rd.onload = function () { res(rd.result); };
++      rd.onerror = rej;
++      rd.readAsDataURL(file);
++    });
++    var nm = String(file.name || "My Hero").replace(/\.[a-z0-9]+$/i, "").slice(0, 24) || "My Hero";
++    var r = await shellApi("/api/custom-tiles", { name: nm, preset: "character", frame_ms: 400, frames: [dataUrl] });
++    if (r && r.ok && r.tile && r.tile.id != null) {
++      _createHero = r.tile.id; _createHeroName = r.tile.name || nm;
++      if (err) err.hidden = true;
++      shellCreatePaintHeroes();
++      shellToast("Your hero is ready: " + _createHeroName);
++    } else {
++      showErr("That picture couldn't become a hero \u2014 " + String((r && r.error) || "try another image.") + " Your pick is unchanged.");
++    }
++  } catch (e) {
++    showErr("That picture couldn't be read \u2014 your pick is unchanged.");
++  }
++}
+ function shellCreateBeginningCard(id, icon, title, description) {
+   var selected = id === _createBeginning;
+   return '<button type="button" class="sh-begin-card" data-beginning="' + id + '" aria-pressed="' + selected + '"' +
+@@ -21505,7 +21658,9 @@ async function shellCreateDo() {
+     btn.focus();
+   };
+   try {
+-    var r = await shellApi("/api/maps/create", { name: _createName, width: 25, height: 15, beginning: _createBeginning });
++    var body = { name: _createName, width: 25, height: 15, beginning: _createBeginning };
++    if (_createHero != null) body.hero_tile = _createHero;   // Stage 8: roster/import pick
++    var r = await shellApi("/api/maps/create", body);
+     if (r && r.ok && r.file) { shellShowCreateStep3(r.file); return; }
+     var msg = String((r && r.error) || "Couldn't create your world.");
+     fail(/name taken|already (exists|used)/i.test(msg)
+@@ -21524,6 +21679,7 @@ function shellShowCreateStep3(file) {
+     '<h2 class="sh-h2">Your world is ready.</h2>' +
+     shellPreviewImg(file) +
+     '<p class="sh-world-line">' + shellCreateEscName(_createName) + "</p>" +
++    (_createHero != null ? '<p class="sh-world-line">Your hero: ' + shellCreateEscName(_createHeroName) + "</p>" : "") +
+     '<button class="sh-btn-primary" id="sh-cr-build">Start Building</button>' +
+     '<button class="sh-btn-secondary" id="sh-cr-play">Play First</button>' +
+     "</div></div></div></div>", "Your world is ready");
+diff --git a/tests/stage8_roster_client_test.js b/tests/stage8_roster_client_test.js
+new file mode 100644
+index 0000000..bc137eb
+--- /dev/null
++++ b/tests/stage8_roster_client_test.js
+@@ -0,0 +1,153 @@
++#!/usr/bin/env node
++// stage8_roster_client_test.js — Stage 8 (Ball Room item 22, Lloyd's
++// ruling): the starter roster. At world creation the player imports their
++// own character or picks from ~10 starter creatures; the pick becomes the
++// world's hero through the ordinary hero_tiles designation, so Stage 7's
++// kind table sizes it (a spider hero is spider-sized). These tests pin
++// the roster's integrity against the REAL shared-library data (every
++// offered row resolves to an existing character tile — no placeholders),
++// the starter/reserved split (reserved rows ship in the data but are
++// never offered), the Stage 7 composition through the real heroDrawScale,
++// the creation wiring (pick rides /api/maps/create; skip sends nothing),
++// and the server stamp in both create paths.
++// Run: node stage8_roster_client_test.js
++const fs = require("fs");
++const path = require("path");
++const html = fs.readFileSync(path.join(__dirname, "..", "editor.html"), "utf8");
++const hud = fs.readFileSync(path.join(__dirname, "..", "crumbs_hud.py"), "utf8");
++const shared = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "shared_library.json"), "utf8"));
++
++let PASS = 0, FAIL = 0;
++function check(name, cond, detail) {
++  if (cond) { PASS++; console.log("  ok: " + name); }
++  else { FAIL++; console.log("  FAIL: " + name + (detail ? " — " + detail : "")); }
++}
++function extract(name) {
++  let start = html.indexOf("async function " + name + "(");
++  if (start < 0) start = html.indexOf("function " + name + "(");
++  if (start < 0) throw new Error("not found: " + name);
++  let i = html.indexOf("{", start), depth = 0;
++  for (let j = i; j < html.length; j++) {
++    if (html[j] === "{") depth++;
++    else if (html[j] === "}") { depth--; if (!depth) return html.slice(start, j + 1); }
++  }
++  throw new Error("unbalanced braces in " + name);
++}
++function extractConst(name) {
++  const start = html.indexOf("const " + name + " =");
++  if (start < 0) throw new Error("const not found: " + name);
++  const end = html.indexOf(";", start);
++  return html.slice(start, end + 1);
++}
++
++// ---------------------------------------------------------------------------
++console.log("== roster integrity: every row resolves to real art ==");
++const R = eval([
++  extractConst("STARTER_ROSTER"),
++  extract("starterRosterOffered"), extract("starterRosterEntry"),
++  "({ STARTER_ROSTER, starterRosterOffered, starterRosterEntry })",
++].join("\n"));
++const roster = R.STARTER_ROSTER;
++const offered = R.starterRosterOffered();
++const byId = {};
++for (const t of shared.tiles) byId[t.id] = t;
++
++check("roster is a data table of rows", Array.isArray(roster) && roster.length >= 11,
++  "rows=" + (roster && roster.length));
++check("every row carries name, species, tid, starter flag", roster.every(r =>
++  typeof r.name === "string" && r.name && typeof r.species === "string" && r.species &&
++  Number.isInteger(r.tid) && typeof r.starter === "boolean"));
++check("tids are unique", new Set(roster.map(r => r.tid)).size === roster.length);
++check("~10 offered starters", offered.length >= 9 && offered.length <= 11,
++  "offered=" + offered.length);
++check("every roster row resolves to an existing tile", roster.every(r => !!byId[r.tid]),
++  roster.filter(r => !byId[r.tid]).map(r => r.tid).join(","));
++check("every roster row maps to a CHARACTER tile (real creature art, no placeholders)",
++  roster.every(r => byId[r.tid] && byId[r.tid].preset === "character"),
++  roster.filter(r => !byId[r.tid] || byId[r.tid].preset !== "character").map(r => r.name).join(","));
++check("species spread: at least 6 distinct species offered",
++  new Set(offered.map(r => r.species)).size >= 6,
++  [...new Set(offered.map(r => r.species))].join(","));
++
++console.log("== the split: reserved ships in the data, never offered ==");
++const reserved = roster.filter(r => !r.starter);
++check("reserved rows exist in the schema", reserved.length >= 1, "reserved=" + reserved.length);
++check("offered set is exactly the starter:true rows",
++  offered.every(r => r.starter) && offered.length === roster.length - reserved.length);
++check("no reserved tid is offered", reserved.every(r => !offered.some(o => o.tid === r.tid)));
++check("entry lookup resolves a roster tid", !!R.starterRosterEntry(offered[0].tid));
++check("entry lookup misses an unknown tid", R.starterRosterEntry(999999) === null);
++
++console.log("== Stage 7 composition: the pick IS the size (real heroDrawScale) ==");
++const S = eval([
++  extractConst("KIND_RULES"), extractConst("KIND_SUB_FALLBACK"),
++  extractConst("PRESENCE_SPREAD"),
++  "const _kindCache = {};",
++  "let spriteTiles = [], customTiles = [], palette = [];",
++  "const customById = {};",
++  "let playHeroSize = 1.0;",
++  extract("tileDefById"), extract("kindDef"), extract("kindInfo"),
++  extract("kindScale"), extract("heroDrawScale"),
++  "function def(id, name, extra) { const d = Object.assign({ id, name }, extra || {});" +
++  "  customTiles.push(d); customById[id] = d; return d; }",
++  "({ heroDrawScale, kindScale, def, setHeroSize: v => { playHeroSize = v; } })",
++].join("\n"));
++for (const t of shared.tiles) if (t.preset === "character") S.def(t.id, t.name, { preset: t.preset });
++const tidOf = name => offered.find(r => r.name === name).tid;
++check("a spider hero draws spider-sized (0.3)", S.heroDrawScale(tidOf("Spider")) === 0.3,
++  "got " + S.heroDrawScale(tidOf("Spider")));
++check("a hydra hero draws hydra-sized (1.9)", S.heroDrawScale(tidOf("Hydra")) === 1.9,
++  "got " + S.heroDrawScale(tidOf("Hydra")));
++check("a hound hero draws hound-sized (0.8)", S.heroDrawScale(tidOf("Hound")) === 0.8,
++  "got " + S.heroDrawScale(tidOf("Hound")));
++check("a knight hero stays the 1.0 reference", S.heroDrawScale(tidOf("Knight")) === 1.0,
++  "got " + S.heroDrawScale(tidOf("Knight")));
++check("every offered hero resolves a sane kind scale",
++  offered.every(r => { const s = S.heroDrawScale(r.tid); return s >= 0.15 && s <= 3; }));
++S.setHeroSize(2);
++check("an explicit build size still wins over the pick (no special-casing)",
++  S.heroDrawScale(tidOf("Spider")) === 2);
++S.setHeroSize(1.0);
++
++console.log("== creation wiring: the pick rides the create call ==");
++check("step 2 renders the hero grid + hidden file input",
++  /id="sh-cr-heroes"/.test(html) && /id="sh-cr-file" accept="image\/\*"/.test(html));
++check("cards paint from the offered rows only",
++  /starterRosterOffered\(\)\.forEach/.test(extract("shellCreatePaintHeroes")));
++check("the Classic default card clears the pick",
++  /_createHero = null; _createHeroName = ""; shellCreatePaintHeroes\(\)/.test(extract("shellCreatePaintHeroes")));
++check("a fresh create flow starts with no pick",
++  /_createHero = null; _createHeroName = "";/.test(extract("shellShowCreate")));
++check("the create body carries hero_tile only when a pick exists",
++  /if \(_createHero != null\) body\.hero_tile = _createHero;/.test(extract("shellCreateDo")) &&
++  /shellApi\("\/api\/maps\/create", body\)/.test(extract("shellCreateDo")));
++check("step 3 names the hero only when one was picked",
++  /_createHero != null \? '<p class="sh-world-line">Your hero: '/.test(html));
++
++console.log("== import: the existing custom-tile import is the route ==");
++const imp = extract("shellCreateImportHero");
++check("import posts to /api/custom-tiles as a character tile",
++  imp.includes('"/api/custom-tiles"') && /preset: "character"/.test(imp));
++check("the imported tile's id becomes the pick",
++  /_createHero = r\.tile\.id;/.test(imp));
++check("a failed import leaves the pick alone (no _createHero write in the error paths)",
++  (imp.match(/_createHero = /g) || []).length === 1);
++
++console.log("== server: the create handler stamps the designation ==");
++const c0 = hud.indexOf('if path == "/api/maps/create":');
++const c1 = hud.indexOf('if path == "/api/maps/meta":', c0);
++const createSrc = hud.slice(c0, c1);
++check("create slice found", c0 >= 0 && c1 > c0);
++check("pick sanitized by the rules endpoint's own _valid_hero_list",
++  createSrc.includes('_valid_hero_list([body.get("hero_tile")])'));
++check("both create paths stamp hero_tiles + the legacy mirror",
++  (createSrc.match(/\["hero_tiles"\] = \[hero_tile\]/g) || []).length === 2 &&
++  (createSrc.match(/\["hero_tile"\] = hero_tile/g) || []).length === 2,
++  "stamps=" + (createSrc.match(/\["hero_tiles"\] = \[hero_tile\]/g) || []).length);
++check("both create responses report the stamped hero_tile",
++  (createSrc.match(/"hero_tile": hero_tile/g) || []).length === 2);
++check("no hero_tile in the body still creates (pick is optional, never a 400)",
++  !/hero_tile[^)]*400/.test(createSrc));
++
++console.log("\nstage8_roster_client_test: " + PASS + " passed, " + FAIL + " failed");
++process.exit(FAIL ? 1 : 0);
+diff --git a/tests/stage8_roster_test.py b/tests/stage8_roster_test.py
+new file mode 100644
+index 0000000..91e9d82
+--- /dev/null
++++ b/tests/stage8_roster_test.py
+@@ -0,0 +1,96 @@
++#!/usr/bin/env python3
++"""stage8_roster_test.py — Stage 8 (Ball Room item 22): the starter roster,
++server side. The creation-time hero pick is stamped into the new world's
++rules as hero_tiles by /api/maps/create, sanitized by the same
++_valid_hero_list the /api/rules endpoint uses. These tests prove every
++roster tid (parsed out of the client's STARTER_ROSTER table) exists in
++the server's real tile registry and survives the sanitizer, that junk
++picks sanitize to nothing (creation proceeds heroless, as before), and
++that the untouched default (DEFAULT_RULES) still starts heroless.
++Pure functions + source reads only — no server, no network, no user data.
++Run: python3 stage8_roster_test.py
++"""
++import os
++import re
++import sys
++
++HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root
++sys.path.insert(0, HERE)
++
++import crumbs_hud as h
++
++PASS, FAIL = 0, 0
++
++
++def check(name, cond, detail=""):
++    global PASS, FAIL
++    if cond:
++        PASS += 1
++        print(f"  ok: {name}")
++    else:
++        FAIL += 1
++        print(f"  FAIL: {name} {detail}")
++
++
++html = open(os.path.join(HERE, "editor.html"), encoding="utf-8").read()
++hud_src = open(os.path.join(HERE, "crumbs_hud.py"), encoding="utf-8").read()
++
++# ---- parse the client's roster table -------------------------------------
++m = re.search(r"const STARTER_ROSTER = \[(.*?)\];", html, re.S)
++check("STARTER_ROSTER table found in editor.html", m is not None)
++rows = []
++if m:
++    for row in re.findall(r"\{([^{}]*)\}", m.group(1)):
++        tid = re.search(r"tid:\s*(\d+)", row)
++        starter = re.search(r"starter:\s*(true|false)", row)
++        name = re.search(r'name:\s*"([^"]+)"', row)
++        if tid and starter and name:
++            rows.append({"tid": int(tid.group(1)),
++                         "starter": starter.group(1) == "true",
++                         "name": name.group(1)})
++offered = [r for r in rows if r["starter"]]
++reserved = [r for r in rows if not r["starter"]]
++
++print("== roster tids against the server's real registry ==")
++check("roster parsed: ~10 offered + reserved rows",
++      len(offered) >= 9 and len(reserved) >= 1,
++      f"offered={len(offered)} reserved={len(reserved)}")
++for r in rows:
++    t = h.assets.tiles.get(r["tid"])
++    check(f"{r['name']} (tid {r['tid']}) exists in assets.tiles", t is not None)
++    if t is not None:
++        check(f"{r['name']} is a character tile named for its kind",
++              "starter" in str(t.get("name", "")).lower()
++              and r["name"].split()[0].lower() in str(t.get("name", "")).lower(),
++              f"registry name={t.get('name')!r}")
++    check(f"{r['name']} survives the hero sanitizer",
++          h._valid_hero_list([r["tid"]]) == [r["tid"]])
++
++print("== the pick contract: junk sanitizes to heroless, never an error ==")
++check("unknown tid dropped", h._valid_hero_list([999999]) == [])
++check("string tid dropped", h._valid_hero_list(["70064"]) == [])
++check("missing pick (None) dropped", h._valid_hero_list([None]) == [])
++check("duplicates collapse, order kept",
++      h._valid_hero_list([70064, 70064, 70074]) == [70064, 70074])
++
++print("== defaults untouched: a world with no pick starts heroless ==")
++check("DEFAULT_RULES still ships hero_tiles empty",
++      h.DEFAULT_RULES.get("hero_tiles") == [])
++
++print("== the create handler stamps the designation (source) ==")
++c0 = hud_src.index('if path == "/api/maps/create":')
++c1 = hud_src.index('if path == "/api/maps/meta":', c0)
++create_src = hud_src[c0:c1]
++check("create sanitizes via _valid_hero_list([body.get(\"hero_tile\")])",
++      '_valid_hero_list([body.get("hero_tile")])' in create_src)
++check("both paths stamp hero_tiles",
++      create_src.count('["hero_tiles"] = [hero_tile]') == 2)
++check("both paths stamp the legacy hero_tile mirror",
++      create_src.count('["hero_tile"] = hero_tile') == 2)
++check("both responses report hero_tile",
++      create_src.count('"hero_tile": hero_tile') == 2)
++check("stamps are gated on a valid pick (skip path writes nothing)",
++      create_src.count("if hero_tile is not None:") == 2)
++
++print(f"\nstage8_roster_test: {PASS} passed, {FAIL} failed")
++sys.exit(1 if FAIL else 0)

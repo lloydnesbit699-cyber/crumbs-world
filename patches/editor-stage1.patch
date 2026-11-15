@@ -1,0 +1,257 @@
+--- a/editor.html
++++ b/editor.html
+@@ -3420,6 +3420,55 @@
+   html.sh-high-contrast #shell-root .sh-menu-help p b { color: #f3ead6; }
+ 
+ </style>
++<style>
++/* v5.67 stage 1: new-console layout shell — ADDITIVE ONLY.
++   Every selector below is nwc- prefixed. No existing rule is altered.
++   Stage 2 wires live tile/tool data into this shell. */
++#nwc-palette-dock{position:fixed;left:0;right:0;bottom:0;z-index:60;background:#14161d;
++  border-top:1px solid #2c3145;padding:8px;min-height:128px;}
++#nwc-palette-dock.nwc-collapsed{display:none;}
++#nwc-palette{display:flex;flex-direction:column;width:340px;max-width:92vw;
++  background:rgba(20,22,29,.97);border:1px solid #2c3145;border-radius:12px;}
++#nwc-palette.nwc-floating{position:fixed;z-index:80;max-height:70vh;
++  box-shadow:0 12px 40px rgba(0,0,0,.6);}
++#nwc-palette.nwc-docked{width:100%;max-width:none;border:none;border-radius:0;background:transparent;}
++#nwc-palette.nwc-docked #nwc-palette-body{resize:none;min-height:0;max-height:180px;}
++#nwc-palette.nwc-docked .nwc-pgrid{display:flex;overflow-x:auto;padding-bottom:4px;}
++#nwc-palette.nwc-docked .nwc-ptile{flex:0 0 76px;}
++#nwc-palette[hidden]{display:none;}
++#nwc-palette-head{display:flex;align-items:center;gap:8px;padding:8px 10px;
++  border-bottom:1px solid #2c3145;cursor:grab;touch-action:none;}
++#nwc-palette-head:active{cursor:grabbing;}
++.nwc-grip{color:#9aa0b5;font-size:16px;letter-spacing:2px;}
++#nwc-palette-title{flex:1;font-size:14px;font-weight:600;color:#e8eaf2;}
++#nwc-palette-hide,#nwc-palette-dockbtn{background:none;border:1px solid #2c3145;color:#e8eaf2;
++  border-radius:8px;width:32px;height:32px;font-size:16px;cursor:pointer;}
++#nwc-palette-body{overflow:auto;resize:both;min-width:220px;min-height:110px;max-height:56vh;padding:10px;}
++#nwc-palette-body .nwc-pgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(64px,1fr));gap:8px;}
++.nwc-ptile{background:#1f2330;border:2px solid #2c3145;border-radius:8px;padding:4px;
++  cursor:pointer;text-align:center;}
++.nwc-ptile.on{border-color:#ff4d5e;}
++.nwc-ptile .nwc-pi{font-size:26px;line-height:1.4;}
++.nwc-ptile .nwc-pl{font-size:10.5px;color:#9aa0b5;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
++.nwc-phint{font-size:13px;color:#9aa0b5;padding:6px 2px;}
++.nwc-popt{display:flex;gap:8px;flex-wrap:wrap;align-items:center;}
++.nwc-popt button{background:#1f2330;color:#e8eaf2;border:2px solid #2c3145;border-radius:8px;
++  padding:10px 14px;font-size:14px;cursor:pointer;}
++.nwc-popt button.on{border-color:#4da3ff;}
++.nwc-thumbgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px;}
++.nwc-cell{background:#1f2330;border:2px solid #2c3145;border-radius:10px;padding:6px 2px 5px;
++  text-align:center;cursor:pointer;min-height:62px;display:flex;flex-direction:column;
++  align-items:center;justify-content:center;gap:3px;color:#e8eaf2;}
++.nwc-cell.on{border-color:#4da3ff;box-shadow:0 0 0 1px #4da3ff;}
++.nwc-cell .nwc-ico{font-size:24px;line-height:1.2;}
++.nwc-cell .nwc-lbl{font-size:11px;line-height:1.15;}
++.nwc-cell:active{transform:scale(.96);}
++.nwc-sec-label{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#9aa0b5;margin:10px 4px 2px;}
++#nwc-palette-fab{position:fixed;right:12px;bottom:12px;z-index:80;background:#4da3ff;color:#06121f;
++  border:none;border-radius:999px;padding:12px 18px;font-size:14px;font-weight:700;cursor:pointer;
++  box-shadow:0 6px 20px rgba(77,163,255,.4);}
++#nwc-palette-fab[hidden]{display:none;}
++</style>
+ </head>
+ <body>
+ 
+@@ -3641,6 +3690,9 @@
+ 
+ <aside class="tray" id="tray-left">
+   <div class="tray-head">Tiles<span class="tray-hint" id="layer-hint">paint the ground</span></div>
++  <!-- v5.67 stage 1: category thumbnails — shell only; taps fill the nwc palette bar -->
++  <div class="nwc-sec-label">Categories</div>
++  <div class="nwc-thumbgrid" id="nwc-cat-grid"></div>
+   <!-- v5.37: live animator preview — upper portion only; the selected card,
+        import, and palette keep their scroll below it. -->
+   <div id="anim-preview">
+@@ -3767,6 +3819,9 @@
+ 
+ <aside class="tray" id="tray-right">
+   <div class="tray-head">Tools</div>
++  <!-- v5.67 stage 1: tool thumbnails — shell only; taps fill the nwc palette bar -->
++  <div class="nwc-sec-label">Tools</div>
++  <div class="nwc-thumbgrid" id="nwc-tool-grid"></div>
+   <!-- v5.35: Phase 2 — the tray morphs into a traits editor for the current
+        selection. Hidden (and layout-neutral) when nothing is selected. -->
+   <div id="traits-morph" hidden></div>
+@@ -3788,6 +3843,16 @@
+   <button id="menu-npcs" title="Villagers and merchants">&#129489; Folks&hellip;</button>
+ </aside>
+ 
++<!-- v5.67 stage 1: palette bar — docked bottom strip; drag ⠿ to float.
++     Shell only: it never owns editor state, it is purely a control surface.
++     Stage 2 wires live tiles/tools into it. -->
++<div id="nwc-palette-dock">
++  <div id="nwc-palette" class="nwc-docked">
++    <div id="nwc-palette-head"><span class="nwc-grip">⠿⠿</span><span id="nwc-palette-title">Palette</span><button id="nwc-palette-dockbtn" title="dock / float">⤢</button><button id="nwc-palette-hide" title="hide (Esc)">×</button></div>
++    <div id="nwc-palette-body"></div>
++  </div>
++</div>
++<button id="nwc-palette-fab" hidden>🎨 Palette</button>
+ <div id="sheet-inspect" class="sheet">
+   <div class="grab"></div>
+   <div class="tray-head">Inspect <span id="inspect-xy" class="tray-hint"></span></div>
+@@ -21704,5 +21769,161 @@
+   } catch (e) {}
+ })();
+ </script>
++<script>
++// v5.67 stage 1: new-console layout shell — ADDITIVE ONLY.
++// Wrapped in an IIFE; touches only nwc-* element ids. Reads and writes no
++// existing globals. The palette bar is a control surface: it never owns editor
++// state (Stage 2 wires live tiles/tools into it).
++(function(){
++"use strict";
++var pal=document.getElementById("nwc-palette");
++if(!pal){return;} /* shell not mounted — bail without touching anything */
++var palBody=document.getElementById("nwc-palette-body"),
++    palTitle=document.getElementById("nwc-palette-title"),
++    fab=document.getElementById("nwc-palette-fab"),
++    dockEl=document.getElementById("nwc-palette-dock"),
++    dockBtn=document.getElementById("nwc-palette-dockbtn"),
++    catsEl=document.getElementById("nwc-cat-grid"),
++    toolsEl=document.getElementById("nwc-tool-grid");
++
++/* v5.67 stage 1: Lloyd's approved seven categories (full taxonomy: audit §7). */
++var CATS=[
++  {id:"walls",label:"Walls",ico:"🧱",n:14},
++  {id:"floors",label:"Floors",ico:"🟩",n:14},
++  {id:"objects",label:"Objects",ico:"📦",n:12},
++  {id:"characters",label:"Characters",ico:"🧑",n:10},
++  {id:"creatures",label:"Creatures",ico:"👾",n:10},
++  {id:"colors",label:"Colors",ico:"🎨",n:12},
++  {id:"collision",label:"Collision",ico:"🚧",n:3}
++];
++/* v5.67 stage 1: mirrors the real tray-right buttons (audit §8). Paint has no
++   button — painting is the default mode after picking a tile — so it carries
++   brush options as a shell. */
++var TOOLS=[
++  {id:"select",label:"Select",ico:"⌖",hint:"Tap anything placed on the map to inspect it."},
++  {id:"paint",label:"Paint",ico:"🖌",opts:["1×","2×","3×","4×"],optTitle:"Brush size"},
++  {id:"eraser",label:"Eraser",ico:"🧽",opts:["1×","2×","3×","4×"],optTitle:"Eraser size"},
++  {id:"height",label:"Height",ico:"⛰",opts:["Raise","Lower","Flatten"],optTitle:"Mode"},
++  {id:"portal",label:"Portal",ico:"🌀",hint:"Tap a door/cave tile, then tap its destination."},
++  {id:"patrol",label:"Patrol",ico:"🚶",hint:"Tap tiles to lay a route, Done ✓ when finished."},
++  {id:"pan",label:"Pan",ico:"✋",hint:"Drag the map to move around."}
++];
++
++function markOn(sel,el,id){
++  var ns=el.querySelectorAll(sel),i;
++  for(i=0;i<ns.length;i++){ns[i].classList.toggle("on",ns[i].getAttribute("data-id")===id);}
++}
++function dockPalette(){
++  pal.classList.remove("nwc-floating");pal.classList.add("nwc-docked");
++  dockEl.appendChild(pal);pal.style.left="";pal.style.top="";
++  dockEl.classList.remove("nwc-collapsed");
++  dockBtn.textContent="⤢";dockBtn.title="float the palette";
++}
++function floatPalette(x,y){
++  document.body.appendChild(pal);
++  pal.classList.remove("nwc-docked");pal.classList.add("nwc-floating");
++  if(x!==undefined){pal.style.left=x+"px";pal.style.top=Math.max(0,y)+"px";}
++  dockBtn.textContent="⇲";dockBtn.title="dock the palette";
++}
++function openPalette(){pal.hidden=false;dockEl.classList.remove("nwc-collapsed");fab.hidden=true;}
++function hidePalette(){pal.hidden=true;dockEl.classList.add("nwc-collapsed");fab.hidden=false;}
++document.getElementById("nwc-palette-hide").onclick=hidePalette;
++dockBtn.onclick=function(){
++  if(pal.classList.contains("nwc-docked")){floatPalette(Math.max(0,window.innerWidth/2-170),120);}
++  else{dockPalette();}
++};
++fab.onclick=openPalette;
++document.addEventListener("keydown",function(e){if(e.key==="Escape"){hidePalette();}});
++/* v5.67 stage 1: drag the header — undocks a docked palette, moves a floating one */
++(function(){
++  var head=document.getElementById("nwc-palette-head"),sx,sy,sl,st;
++  head.addEventListener("pointerdown",function(e){
++    if(e.target.closest("button")){return;}
++    if(pal.classList.contains("nwc-docked")){
++      var r0=pal.getBoundingClientRect();floatPalette(r0.left,r0.top);
++    }
++    sx=e.clientX;sy=e.clientY;
++    var r=pal.getBoundingClientRect();sl=r.left;st=r.top;
++    try{head.setPointerCapture(e.pointerId);}catch(err){}
++    function mv(ev){pal.style.left=(sl+ev.clientX-sx)+"px";pal.style.top=Math.max(0,st+ev.clientY-sy)+"px";}
++    function up(){head.removeEventListener("pointermove",mv);head.removeEventListener("pointerup",up);}
++    head.addEventListener("pointermove",mv);
++    head.addEventListener("pointerup",up);
++  });
++})();
++
++function shellTile(cat,i){
++  /* v5.67 stage 1 placeholder — Stage 2 renders live tiles here */
++  var d=document.createElement("div");d.className="nwc-ptile";
++  var pi=document.createElement("div");pi.className="nwc-pi";pi.textContent=cat.ico;
++  var pl=document.createElement("div");pl.className="nwc-pl";pl.textContent=cat.label+" "+(i+1);
++  d.appendChild(pi);d.appendChild(pl);
++  d.title=cat.label+" "+(i+1)+" — live tiles land in Stage 2";
++  d.onclick=function(){
++    var ns=palBody.querySelectorAll(".nwc-ptile"),k;
++    for(k=0;k<ns.length;k++){ns[k].classList.remove("on");}
++    d.classList.add("on");
++  };
++  return d;
++}
++function renderPaletteShell(kind,item){
++  palBody.innerHTML="";
++  var h,wrap,row,b,i;
++  if(kind==="cat"){
++    palTitle.textContent=item.label+" — tap a tile";
++    wrap=document.createElement("div");wrap.className="nwc-pgrid";
++    for(i=0;i<item.n;i++){wrap.appendChild(shellTile(item,i));}
++    palBody.appendChild(wrap);
++    h=document.createElement("div");h.className="nwc-phint";
++    h.textContent=item.n+" slots — live "+item.label.toLowerCase()+" tiles land in Stage 2";
++    palBody.appendChild(h);
++  }else{
++    palTitle.textContent=item.label+" — options";
++    if(item.opts){
++      h=document.createElement("div");h.className="nwc-phint";h.textContent=item.optTitle;
++      palBody.appendChild(h);
++      row=document.createElement("div");row.className="nwc-popt";
++      for(i=0;i<item.opts.length;i++){
++        (function(label){
++          var bb=document.createElement("button");bb.textContent=label;
++          bb.onclick=function(){
++            var bs=row.querySelectorAll("button"),k;
++            for(k=0;k<bs.length;k++){bs[k].classList.remove("on");}
++            bb.classList.add("on");
++          };
++          row.appendChild(bb);
++        })(item.opts[i]);
++      }
++      palBody.appendChild(row);
++    }
++    if(item.hint){
++      h=document.createElement("div");h.className="nwc-phint";h.textContent=item.hint;
++      palBody.appendChild(h);
++    }
++  }
++}
++function buildCell(kind,item){
++  var d=document.createElement("div");d.className="nwc-cell";d.setAttribute("data-id",item.id);
++  var ico=document.createElement("div");ico.className="nwc-ico";ico.textContent=item.ico;
++  var lb=document.createElement("div");lb.className="nwc-lbl";lb.textContent=item.label;
++  d.appendChild(ico);d.appendChild(lb);
++  d.onclick=function(){
++    if(kind==="cat"){markOn(".nwc-cell",catsEl,item.id);markOn(".nwc-cell",toolsEl,null);}
++    else{markOn(".nwc-cell",toolsEl,item.id);markOn(".nwc-cell",catsEl,null);}
++    renderPaletteShell(kind,item);openPalette();
++  };
++  return d;
++}
++(function init(){
++  var i;
++  for(i=0;i<CATS.length;i++){catsEl.appendChild(buildCell("cat",CATS[i]));}
++  for(i=0;i<TOOLS.length;i++){toolsEl.appendChild(buildCell("tool",TOOLS[i]));}
++  palTitle.textContent="Palette";
++  var h=document.createElement("div");h.className="nwc-phint";
++  h.textContent="Tap a tile category (left) or a tool (right) — this strip becomes its palette. Drag ⠿ to float it, × to hide it.";
++  palBody.appendChild(h);
++})();
++})();
++</script>
+ </body>
+ </html>

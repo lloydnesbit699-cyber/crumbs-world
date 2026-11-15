@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""cleanup-root.py — organize the Crumbs World repo root.
+
+Moves doc files into docs/ and one-shot patch scripts into patches/.
+Uses `git mv` for tracked files so git preserves their history.
+Nothing is deleted. Idempotent: safe to run twice.
+Run from the repo root:  python cleanup-root.py
+"""
+import os
+import shutil
+import subprocess
+import sys
+
+DOCS = [
+    "CHANGELOG.md", "CHARTER.md", "COMMERCIAL_TERMS.md",
+    "MELODY_KNOWLEDGE.md", "MIGRATION.md",
+    "PHASE1_README.md", "PHASE1_REVIEW_WREN.md",
+    "PHASE2_README.md", "PHASE3_README.md", "PHASE3B_README.md",
+    "POSITIONING.md", "REPAIR_LAWS.md",
+    "itch-draft.md", "parked_fixes.md",
+    "playtest-v560-results.md", "playtest-v561-checklist.md",
+    "replit.md", "traits-redesign-proposal.md", "vault_map.txt",
+    # README.txt stays at root on purpose — it's the landing doc.
+]
+PATCH_SCRIPTS = [
+    "finish-rename.py", "fix-splash.py", "apply-bug-report.py",
+]
+
+CHECK_REFS_IN = ("editor.html", "crumbs_hud.py", "crumbs_core.py")
+
+
+def is_tracked(name):
+    r = subprocess.run(["git", "ls-files", "--error-unmatch", name],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return r.returncode == 0
+
+
+def referenced_by(name):
+    """Crude safety check: is this filename mentioned inside game code?"""
+    for root in CHECK_REFS_IN:
+        if os.path.isfile(root):
+            with open(root, "r", encoding="utf-8", errors="ignore") as f:
+                if name in f.read():
+                    return root
+    return None
+
+
+def main():
+    os.makedirs("docs", exist_ok=True)
+    os.makedirs("patches", exist_ok=True)
+    moved, skipped = 0, 0
+    for name in DOCS + PATCH_SCRIPTS:
+        dest_dir = "docs" if name in DOCS else "patches"
+        dest = os.path.join(dest_dir, os.path.basename(name))
+        if not os.path.isfile(name):
+            print(f"  [skip] {name}: not found")
+            skipped += 1
+            continue
+        if os.path.isfile(dest):
+            print(f"  [skip] {name}: already in {dest_dir}/")
+            skipped += 1
+            continue
+        ref = referenced_by(name)
+        if ref:
+            print(f"  [skip] {name}: referenced by {ref}, leaving in place")
+            skipped += 1
+            continue
+        if is_tracked(name):
+            r = subprocess.run(["git", "mv", name, dest],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                print(f"  [ERR] git mv {name}: {r.stderr.strip()}")
+                skipped += 1
+                continue
+            print(f"  [ok] git mv {name} -> {dest}")
+        else:
+            shutil.move(name, dest)
+            print(f"  [ok] moved {name} -> {dest} (untracked)")
+        moved += 1
+    print(f"\nDone: {moved} moved, {skipped} skipped. Nothing deleted.")
+    print("Next: review with  git status --short")
+    print('Then:  git commit -m "organize: docs into docs/, patch scripts into patches/" && git push')
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

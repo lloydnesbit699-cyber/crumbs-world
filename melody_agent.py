@@ -1621,7 +1621,7 @@ def brain_backends():
     fallback. MELODY_BRAIN=gemini flips the order; =ollama goes home to
     Lloyd's own weights; =off is knowledge-only.
     """
-    mode = _env("MELODY_BRAIN", "groq").lower()
+    mode = _env("MELODY_BRAIN", "groq").strip().lower()
     order = []
     if mode == "off":
         return order
@@ -1636,9 +1636,9 @@ def brain_backends():
                      _env("MELODY_PROXY_MODEL", "melody-prime"))]
         return order
     if mode == "ollama":
-        base = _env("MELODY_BRAIN_BASE", "http://127.0.0.1:11434/v1").rstrip("/")
+        base = (_env("MELODY_BRAIN_BASE") or "http://127.0.0.1:11434/v1").rstrip("/")
         return [("ollama(home)", base + "/chat/completions", "ollama",
-                 _env("MELODY_MODEL", "melody-qwen15"))]
+                 (_env("MELODY_MODEL") or "melody-c1"))]
     gem_key = _env("GEMINI_API_KEY")
     groq_key = _env("GROQ_API_KEY")
     groq = ("groq+gpt-oss",
@@ -1903,11 +1903,10 @@ def handle_stt(script_dir, username, audio_bytes, filename="voice.webm",
         if not valid_username(username) and username != _LOCAL_USER:
             # demo / no session: the pre-login taste gets no model calls
             return {"ok": False, "error": "login required"}
-        # v5.51.8: voice input is Basic+ — free is text-only.
-        if tier not in ("basic", "pro"):
-            return {"ok": False,
-                    "error": ("voice input is a Basic perk — free is text-only. "
-                              "Upgrade to talk to her out loud!")}
+        # Lloyd's call 2026-11-18: everyone gets her voice — no tier
+        # gate on voice input. The quota is the leash (free 200 /
+        # basic 1500 / pro 3000 a month), same as the tool belt
+        # (v5.51.9). Tiers otherwise untouched.
         audio_bytes = audio_bytes or b""
         if len(audio_bytes) < _STT_MIN_BYTES:
             return {"ok": False,

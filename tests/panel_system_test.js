@@ -144,10 +144,11 @@ check("docked needs a wide screen; narrow falls back to sliding trays",
 check("tray tab bar styling exists", /\.tray-tabs \{/.test(html) && /\.tray-tabs button\.on/.test(html));
 
 console.log("== the little [x] on every panel ==");
-check("the palette bar's head carries a close button naming its gesture",
-  /id="nwc-palette-hide" title="hide \(Esc\)">×<\/button>/.test(html));
-check("the palette [x] is wired straight to hidePalette",
-  /document\.getElementById\("nwc-palette-hide"\)\.onclick=hidePalette;/.test(html));
+check("no floating palette popup: #nwc-palette and #nwc-palette-dock are gone (UI fix batch items 1+7)",
+  !html.includes('id="nwc-palette"') && !html.includes('id="nwc-palette-dock"'));
+check("no palette hide/float wiring left: hidePalette/dockPalette/floatPalette/openPalette are gone",
+  !html.includes("hidePalette") && !html.includes("dockPalette") &&
+  !html.includes("floatPalette") && !html.includes("openPalette"));
 check("every tray tab bar ends with an [x] that closes the overlays",
   /button\.tx[\s\S]*?x\.onclick = \(\) => closeOverlays\(\)/.test(html));
 check("the tray [x] has its own styling", /\.tray-tabs button\.tx \{/.test(html));

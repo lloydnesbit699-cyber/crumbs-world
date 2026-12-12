@@ -17,10 +17,12 @@ function check(name, cond, detail) {
 
 // ---- static wiring: Move toggle restored --------------------------------
 console.log("== Move toggle ==");
-const hideBlock = html.match(/#paint-strip,#strip-search-row[^{]*\{display:none!important;\}/);
-check("stage-3 hide list still exists", !!hideBlock);
-check("btn-pan NOT hidden by stage-3 list", !!hideBlock && !hideBlock[0].includes("#btn-pan"),
-  hideBlock ? hideBlock[0].slice(0, 120) : "no block");
+const hideList = html.match(/#btn-traits,#btn-link,#btn-clear\{display:none!important;\}[\s\S]{0,400}#tray-right > #menu-npcs\{display:none!important;\}/);
+check("stage-3 hide list still exists (tool buttons + layer-seg only)", !!hideList);
+check("btn-pan NOT hidden by stage-3 list", !!hideList && !hideList[0].includes("#btn-pan"),
+  hideList ? hideList[0].slice(0, 120) : "no block");
+check("tray surface NOT hidden: #paint-strip is out of the hide list (UI fix batch item 1)",
+  !/#paint-strip[^{]*\{display:none!important;\}/.test(html));
 check("Move button present (camera pill since Stage 4)",
   html.includes('<button id="btn-pan"') && html.includes(">Move</button>"));
 check("btn-pan toggles the D-pad mode, and drag-pan stays dead (§17 + Lloyd's Move ruling 2026-10-23)",

@@ -24,7 +24,7 @@ $startupLog = Join-Path $repoDir 'logs\melody-prime-startup.log'
 
 function Write-StartupLog([string]$level, [string]$msg) {
     $dir = Split-Path -Parent $startupLog
-    if (-not (Test-Path -LiteralPath $dir -PathType Directory)) {
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
     $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')

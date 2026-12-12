@@ -194,8 +194,8 @@ console.log("== static: v5.44 Advanced surface ==");
 {
   check("state tags are labeled chips",
         /<span class="te">🌿<\/span><span class="tl">Idle<\/span><span class="tc">/.test(html));
-  check("all six tags carry frame counts",
-        ["Idle", "Walk", "Sleep", "Talk", "Hurt", "Magic"]
+  check("all seven tags carry frame counts",
+        ["Idle", "Walk", "Sleep", "Talk", "Hurt", "Magic", "Swim"]
           .every(n => new RegExp('<span class="te">[\\s\\S]{1,4}</span><span class="tl">' + n + "</span><span class=\"tc\">").test(html)));
   check("filmstrip container exists", html.indexOf('id="filmstrip"') >= 0);
   check("filmstrip cards have duplicate + delete",

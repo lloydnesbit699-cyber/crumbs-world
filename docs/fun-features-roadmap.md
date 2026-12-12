@@ -206,7 +206,10 @@ loop is enjoyable on phones and desktop.
 
 ## Out of scope for this roadmap
 
-- Mandatory accounts, live multiplayer, cloud saves, or public rankings.
+- Mandatory accounts, cloud saves, or public rankings. (Live multiplayer
+  used to sit on this line too — v6.5 stage 1 shipped it as the open-world
+  MMORPG map option: kind `mmorpg`, live presence + positions in the
+  Commons. See the pre-launch MMORPG scope notes for the stages.)
 - A large open-ended RPG campaign or a grind-based progression economy.
 - Random punishment, hidden damage rules, or secrets that require pixel
   hunting with no clue.

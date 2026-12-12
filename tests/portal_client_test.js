@@ -37,17 +37,24 @@ let groups = groupMaps([
   { file: "shop.json", kind: "interior", modified: 5 },
   { file: "field.json", kind: "overworld", modified: 30 },
   { file: "legacy.json", modified: 1 },
+  { file: "open.json", kind: "mmorpg", modified: 40 },
 ]);
-check("two groups", groups.length === 2);
-check("worlds first", groups[0].title === "Worlds");
-check("pockets group titled", groups[1].title === "Pockets & interiors");
-check("worlds hold overworld + kindless",
-  groups[0].maps.map(m => m.file).join(",") === "home.json,field.json,legacy.json",
+// v6.5 (MMORPG stage 1): three groups now — open worlds first, then the
+// two v5.42 groups exactly as before.
+check("three groups", groups.length === 3);
+check("open worlds first", groups[0].title === "Open worlds — live multiplayer");
+check("open worlds hold mmorpg maps",
+  groups[0].maps.map(m => m.file).join(",") === "open.json",
   JSON.stringify(groups[0].maps.map(m => m.file)));
-check("pockets hold pocket + interior",
-  groups[1].maps.map(m => m.file).join(",") === "cave.json,shop.json",
+check("worlds second", groups[1].title === "Worlds");
+check("pockets group titled", groups[2].title === "Pockets & interiors");
+check("worlds hold overworld + kindless",
+  groups[1].maps.map(m => m.file).join(",") === "home.json,field.json,legacy.json",
   JSON.stringify(groups[1].maps.map(m => m.file)));
-check("current map tops its group", groups[0].maps[0].file === "home.json");
+check("pockets hold pocket + interior",
+  groups[2].maps.map(m => m.file).join(",") === "cave.json,shop.json",
+  JSON.stringify(groups[2].maps.map(m => m.file)));
+check("current map tops its group", groups[1].maps[0].file === "home.json");
 // newest-modified first after the current map
 groups = groupMaps([
   { file: "a.json", kind: "overworld", modified: 5 },
@@ -58,8 +65,9 @@ groups = groupMaps([
   { file: "a.json", kind: "overworld", modified: 5 },
   { file: "b.json", kind: "overworld", modified: 50 },
 ]);
-check("newest modified first", groups[0].maps[0].file === "b.json");
-check("empty list -> two empty groups",
+check("newest modified first", groups[1].maps[0].file === "b.json");
+check("empty list -> three empty groups",
+  groupMaps([]).length === 3 &&
   groupMaps([]).every(g => g.maps.length === 0));
 check("null-safe", groupMaps(null).every(g => g.maps.length === 0));
 

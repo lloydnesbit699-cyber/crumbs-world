@@ -1,10 +1,13 @@
 #!/usr/bin/env node
-// stage4_pills_client_test.js — Stage 4 (§18, Ball Room item 19):
-// the top pill row. One row of pop-open pills under the black HUD bar;
-// the right-edge bubble stack retired into pill homes; the budget
-// strip became the persistent health/status pill (undo LEFT it for
-// the left-side edit pill); the Palette pill's home is the row
-// (item 13); Melody's bubble is NOT in the row and stays a circle.
+// stage4_pills_client_test.js — Stage 4 (§18, Ball Room item 19) as
+// rebuilt by the HUD topbar work (2026-11-16): the pill row retired.
+// Its action pills (Camera, World, Survey) live in the hamburger
+// menu's Controls section; the budget strip lives in the bottom
+// status bar; the pop-open panels, their handlers and the pill
+// exclusivity behavior are unchanged. The budget strip became the
+// persistent health/status pill (undo LEFT it for the left-side edit
+// pill); Melody's bubble is NOT in the menu or the bar and stays a
+// circle.
 // Run: node stage4_pills_client_test.js
 const fs = require("fs");
 const path = require("path");
@@ -31,23 +34,48 @@ function extract(name) {
   throw new Error("unbalanced braces in " + name);
 }
 
-const rowSlice = between('id="pill-row"', 'id="pill-panel-camera"');
+const hamSlice = between('id="hamburger-menu"', 'id="server-banner"');
+const sbSlice = between('id="statusbar"', 'id="pill-panel-camera"');
 const camSlice = between('id="pill-panel-camera"', 'id="pill-panel-world"');
 const worldSlice = between('id="pill-panel-world"', 'id="edit-pill"');
 const clusterSlice = between('id="zoom-cluster"', "</div>");
 
-console.log("== the one row at the top ==");
-check("pill row exists", rowSlice.length > 0);
-check("Camera pill in the row", rowSlice.includes('id="pill-camera"'));
-check("World-systems pill in the row", rowSlice.includes('id="pill-world"'));
-check("Survey pill in the row is the world-lens toggle itself",
-  rowSlice.includes('id="world-lens-toggle"') && rowSlice.includes("Survey"));
-check("health pill (budget strip) lives in the row", rowSlice.includes('id="budget-strip"'));
-check("Palette pill lives in the row (item 13's home)", rowSlice.includes('id="nwc-palette-fab"'));
-check("row is one flex line with horizontal scroll as the phone safety net",
-  /#pill-row\s*\{[^}]*overflow-x:\s*auto/.test(html));
-check("under 520px the group pills collapse to icon-only (v5.23 precedent)",
-  /@media \(max-width: 520px\)[\s\S]{0,400}\.pill-btn \.pill-lbl\s*\{\s*display: none/.test(html));
+console.log("== the hamburger menu + status bar (HUD topbar work) ==");
+check("hamburger menu exists", hamSlice.length > 0);
+check("the pill row itself is gone", !html.includes('id="pill-row"'));
+check("Camera control in the hamburger Controls section", hamSlice.includes('id="pill-camera"'));
+check("World-systems control in the hamburger Controls section", hamSlice.includes('id="pill-world"'));
+check("Survey control in the hamburger is the world-lens toggle itself",
+  hamSlice.includes('id="world-lens-toggle"') && hamSlice.includes("Survey"));
+check("budget strip lives in the status bar", sbSlice.includes('id="budget-strip"'));
+check("no Palette pill in the hamburger: the palette is the 7-slot hotbar now (UI fix batch item 1)", !hamSlice.includes('id="nwc-palette-fab"'));
+check("status bar is one flex line with horizontal scroll as the phone safety net",
+  /#statusbar\s*\{[^}]*overflow-x:\s*auto/.test(html));
+check("Controls keep their labels in the hamburger on narrow phones (menu rows, not a cramped row)",
+  /#hamburger-menu \.pill-btn \.pill-lbl[^{]*\{[^}]*display:\s*inline/.test(html));
+check("status bar carries the save / map / validation / autosave / version slots",
+  sbSlice.includes('id="sb-save"') && sbSlice.includes('id="sb-map"') &&
+  sbSlice.includes('id="sb-validation"') && sbSlice.includes('id="sb-autosave"') &&
+  sbSlice.includes('id="sb-version"'));
+check("update + recovery pills moved to the status bar as sb-update / sb-recovery",
+  sbSlice.includes('id="sb-update"') && sbSlice.includes('id="sb-recovery"'));
+
+console.log("== the slim top bar (v5.1) ==");
+const topSlice = between('id="topbar"', 'id="hamburger-menu"');
+check("hamburger button opens the menu", topSlice.includes('id="btn-hamburger"'));
+check("title stays in the bar", topSlice.includes('id="title"'));
+check("undo/redo stay in the bar", topSlice.includes('id="btn-undo2"') && topSlice.includes('id="btn-redo2"'));
+check("no menubar in the top bar any more", !html.includes('id="menubar"'));
+check("all five menus live in the hamburger",
+  (hamSlice.match(/class="mtop"/g) || []).length === 5);
+check("hamburger menu is a .menu-drop (overlay machine: scrim, click-away, Escape)",
+  /id="hamburger-menu" class="menu-drop"/.test(html));
+check("guarded sections degrade: Modes hidden unless setEditorMode exists",
+  hamSlice.includes('id="ham-sec-modes" hidden') && html.includes('typeof setEditorMode !== "function"'));
+check("guarded entries degrade: Validation hidden unless openValidationCenter exists",
+  hamSlice.includes('id="ham-validation"') && html.includes('typeof openValidationCenter !== "function"'));
+check("guarded entries degrade: Search hidden unless openClassicCommandPalette exists",
+  hamSlice.includes('id="ham-search"') && html.includes('typeof openClassicCommandPalette !== "function"'));
 
 console.log("== camera pill hosts the camera controls (moved, not rewritten) ==");
 check("altitude bar (#play-modes) moved into the camera panel", camSlice.includes('id="play-modes"'));
@@ -98,7 +126,8 @@ check("pill-undo wired to the same doUndo as top bar + menu",
 check("pill-redo wired to the same doRedo", /r\.onclick = doRedo/.test(html));
 
 console.log("== Melody is not a tool: her circle is untouched ==");
-check("Mel's FAB is NOT inside the pill row", !rowSlice.includes("melody-fab"));
+check("Mel's FAB is NOT inside the hamburger menu", !hamSlice.includes("melody-fab"));
+check("Mel's FAB is NOT inside the status bar", !sbSlice.includes("melody-fab"));
 check("Mel's FAB is NOT inside either pill panel",
   !camSlice.includes("melody-fab") && !worldSlice.includes("melody-fab"));
 check("Mel's FAB is still a lone perfect circle, bottom-right",

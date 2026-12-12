@@ -39,6 +39,29 @@ page shows which world you're in.
 Import your own art as custom tiles — they land on your shelf. Your private
 vault has its own shelf; the Commons has a shared shelf everyone adds to.
 Rename a tile by tapping its name under its picture in the palette.
+See "Importing pictures and animating them" for making them move.
+
+## Importing pictures and animating them
+You can bring any picture into the game — a photo, a drawing, anything —
+and make it move. Import it in the Tiles tray (give it a name, tap Add
+tile), and it lands on your shelf as a custom tile. Sprite sheets work
+too (PNG, 8/16/32px, PICO-8 preset supported).
+Pick a photo that shows the whole subject — the game animates the
+picture as-is and doesn't fill in missing parts, so a photo without
+legs will look odd walking around.
+
+To animate it, select your imported tile in the Tiles tray, then open the
+Animation menu and tap Open animator. There are two modes: beginner cards
+for quick picks, and advanced controls for fine detail. Every tile gets
+seven states — Idle, Walk, Sleep, Talk, Hurt, Magic, Swim — and each
+state can have its own motion (bob, arc, burst, sway), colors, magic
+glow, and frame speed. The tray shows a live preview as you work. Once
+it's on the map, it keeps animating.
+
+Who can use it depends on where you import it: import while you're in
+your private vault and only you can use it; import while you're in the
+Commons and everyone can use it. Private imports never show up in the
+Commons, and Commons imports never show up in your vault.
 
 ## Missions and patrols
 Missions are quest text with goals the game tracks. Patrols are routes you

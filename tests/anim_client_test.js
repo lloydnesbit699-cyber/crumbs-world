@@ -3,8 +3,9 @@
 // Extracts stateParams + stateFrameIdx + animLerpParams + tileHasMotion from
 // editor.html and exercises the shared state model against stubbed globals:
 // state fallback chains, per-state frames/timing, Rive-style blends, and
-// legacy-fx backward compatibility. Also static checks: six preset cards
-// exist, the preset table has six entries, the Advanced act row gained
+// legacy-fx backward compatibility. Also static checks: thirteen preset
+// cards exist, the preset table has thirteen entries, the Advanced act
+// row gained
 // "alive", and the Animation menu carries the state picker.
 // Run: node anim_client_test.js
 const fs = require("fs");
@@ -120,11 +121,12 @@ console.log("== static: beginner surface ==");
 const cards = (html.match(/class="anim-card"/g) || []).length;
 check("cards are built in JS (container exists)", html.indexOf('id="anim-cards"') >= 0);
 const presetKeys = ((html.match(/const ANIM_PRESETS = \{[\s\S]*?\n\};/) || [""])[0]
-  .match(/^\s{2}(alive|bounce|float|pulse|shake|magic):\s+\{/gm) || []).length;
-check("ANIM_PRESETS has six entries", presetKeys === 6, "found " + presetKeys);
-["alive", "bounce", "float", "pulse", "shake", "magic"].forEach(k => {
+  .match(/^\s{2}(alive|bounce|float|pulse|shake|magic|flight|glide|leap|dash|victory|swim|run):\s+\{/gm) || []).length;
+check("ANIM_PRESETS has thirteen entries", presetKeys === 13, "found " + presetKeys);
+["alive", "bounce", "float", "pulse", "shake", "magic",
+ "flight", "glide", "leap", "dash", "victory", "swim", "run"].forEach(k => {
   check("preset card for " + k, html.indexOf('"' + k + '":') >= 0 ||
-        html.indexOf(k + ":  {") >= 0 || html.indexOf(k + ": {") >= 0);
+        new RegExp(k + ":\\s+\\{").test(html));
 });
 check("each card has a feel slider", html.indexOf('aria-label="motion intensity"') >= 0);
 check("magic card has aura color swatches", html.indexOf("anim-card-sw") >= 0);

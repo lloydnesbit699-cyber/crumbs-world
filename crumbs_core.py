@@ -1288,6 +1288,28 @@ def natural_grid(assets_tiles, biome_name, seed, w, h, noise_over=None):
                          noise, x, y) for x in range(w)] for y in range(h)]
 
 
+def natural_strip(assets_tiles, biome_name, seed, x0, y0, w, h,
+                  noise_over=None):
+    """v6.5: the seed's own ground for the rectangle starting at (x0, y0) —
+    the growing map's chunk generator. The same pure function as
+    natural_grid, evaluated at ABSOLUTE coordinates, so a strip grown
+    later matches exactly the ground the seed would have placed there
+    all along (Godot Stage 5 rule: the same cell always grows the same
+    tile). One noise/color-map build per strip. None when the map has
+    no known biome/seed."""
+    if biome_name not in BIOMES or seed is None:
+        return None
+    biome = BIOMES[biome_name]
+    color_map, fallback = _build_color_map(assets_tiles, biome_name)
+    noise = NoiseGenerator(seed)
+    settings = dict(biome["noise_settings"])
+    if noise_over:  # v5.29: preset recipes tweak the noise
+        settings.update(noise_over)
+    return [[_biome_cell(biome_name, color_map, fallback, settings,
+                         noise, x0 + x, y0 + y) for x in range(w)]
+            for y in range(h)]
+
+
 class WorldMap:
     def __init__(self, width, height, assets):
         self.width, self.height = width, height

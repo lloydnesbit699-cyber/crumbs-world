@@ -175,6 +175,19 @@ TESTER_SHELL = os.environ.get("CRUMBS_TESTER_SHELL", "1") != "0"
 # four places). 500x500 = 250k cells. The client additionally caps tilePx so
 # the full-map backing canvas never exceeds 4096px per side (see editor.html).
 MAP_MAX = 500
+# v6.5: the growing map (Godot Stage 5, ported to the web game's dense
+# grid). A map grows one chunk at a time as the hero explores toward its
+# edges; new ground is the map seed's own terrain. Growth is append-only
+# (east/south) so every existing tile keeps its coordinates — west/north
+# growth would shift every NPC, portal, patrol, item, name, trait and
+# live MMO position, and is a later step. GROW_MAX is the growth ceiling:
+# manual resize/create stay capped at MAP_MAX, only growth goes past it,
+# so a 500x500 open world CAN grow (to 1000x1000 at most — 1M cells is
+# the largest the whole-grid client model sanely carries).
+GROW_CHUNK = 32            # tiles of new ground per growth event
+GROW_TRIGGER_TILES = 4     # grow when the hero comes this close to an edge
+GROW_MAX = 1000            # growth ceiling per dimension (2x MAP_MAX)
+GROW_KINDS = ("overworld", "mmorpg")  # pockets/interiors are bounded rooms
 # v5.41: Dijkstra visited-node guard — a cross-map path on 250k cells could
 # otherwise explore the whole grid per leg (~seconds); 100k pops bounds the
 # worst case while no sane patrol leg ever needs that many.
@@ -587,6 +600,8 @@ SCHEMA_VERSION = 2  # v5.29: object-layer cells may be {tid,size,hero,flavor,
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 HTML_PATH = os.path.join(SCRIPT_DIR, "editor.html")
 HTML_MIN_PATH = os.path.join(SCRIPT_DIR, "editor.min.html")
+# Command Center Stage 2: second owner-only page, same server.
+COMMAND_HTML_PATH = os.path.join(SCRIPT_DIR, "command-center.html")
 DEFAULT_SAVE = "hud_map.json"
 
 
@@ -663,6 +678,70 @@ def _get_editor_payload(shell_on):
                 _EDITOR_CACHE.pop(next(iter(_EDITOR_CACHE)), None)
         return payload
     return None
+
+
+def _get_command_payload():
+    """Command Center Stage 2: stamped command-center bytes + gzip form.
+
+    Same cache/stamp/gzip/ETag pattern as _get_editor_payload (shared
+    cache — keys include the candidate path, so the two pages never
+    collide). Version token only; the command center has no shell mode.
+    """
+    candidate = COMMAND_HTML_PATH
+    try:
+        if os.path.islink(candidate):
+            return None
+        before = os.stat(candidate)
+        if not os.path.isfile(candidate):
+            return None
+    except OSError:
+        return None
+    key = (candidate, getattr(before, "st_mtime_ns", int(before.st_mtime * 1e9)),
+           before.st_size, APP_VERSION)
+    with _EDITOR_CACHE_LOCK:
+        hit = _EDITOR_CACHE.get(key)
+        if hit is not None:
+            return hit
+    # A concurrent deploy may replace the file between stat and read.
+    # Retry once if its identity changes, then let the next request retry.
+    try:
+        with open(candidate, "rb") as stream:
+            body = stream.read()
+        after = os.stat(candidate)
+    except OSError:
+        return None
+    before_stamp = (getattr(before, "st_mtime_ns", int(before.st_mtime * 1e9)),
+                    before.st_size)
+    after_stamp = (getattr(after, "st_mtime_ns", int(after.st_mtime * 1e9)),
+                   after.st_size)
+    if before_stamp != after_stamp or len(body) != after.st_size:
+        try:
+            with open(candidate, "rb") as stream:
+                body = stream.read()
+            after = os.stat(candidate)
+        except OSError:
+            return None
+        if len(body) != after.st_size:
+            return None
+        key = (candidate, getattr(after, "st_mtime_ns", int(after.st_mtime * 1e9)),
+               after.st_size, APP_VERSION)
+    if b"%%CRUMBS_VERSION%%" not in body:
+        # A malformed/stale generated file must not mask the readable
+        # source page; source failure below becomes a clear 500 response.
+        return None
+    body = body.replace(b"%%CRUMBS_VERSION%%", APP_VERSION.encode("utf-8"))
+    gzipped = gzip.compress(body, compresslevel=6, mtime=0)
+    payload = {
+        "body": body,
+        "gzipped": gzipped,
+        "etag_identity": '"cw-%s"' % hashlib.sha256(body).hexdigest(),
+        "etag_gzip": '"cw-%s"' % hashlib.sha256(gzipped).hexdigest(),
+    }
+    with _EDITOR_CACHE_LOCK:
+        _EDITOR_CACHE[key] = payload
+        while len(_EDITOR_CACHE) > _EDITOR_CACHE_MAX:
+            _EDITOR_CACHE.pop(next(iter(_EDITOR_CACHE)), None)
+    return payload
 
 
 def _accepts_gzip(header):
@@ -773,6 +852,11 @@ _MAX_PASSWORD_LEN = 1024
 _RL_LOGIN = (5, 60)
 
 _vault_lock = threading.RLock()   # held for whole /api/* requests in public mode
+# Auth break-test: auth requests serialize on their own lock (see the
+# /api/auth/ exemptions in do_GET/do_POST) — a slow auth request must
+# never freeze the game API, but users.json still needs auth requests
+# serialized against each other.
+_auth_lock = threading.RLock()
 _vault_states = {}                # vault_id -> {global_name: object}
 _active_vault = None              # vault_id whose objects the globals point at
 _active_custom_tids = set()       # custom tile ids currently registered in assets
@@ -1187,6 +1271,37 @@ def _device_token_hash(tok):
     return hashlib.sha256(tok.encode("utf-8")).hexdigest()
 
 
+# -- login-security package: front-door one-time login tokens --------------
+# The front door (https://nesbitsfixit.com/crumbs-world/) logs a player in
+# and hands them to the game with a single-use token in the URL fragment.
+# A token proves the password only — the owner device gate still applies at
+# redemption (see /api/auth/token/login). Only the token hash is stored.
+FRONTDOOR_ORIGIN = "https://nesbitsfixit.com"
+_LOGIN_TOKEN_TTL = 300  # one-time login tokens live 5 minutes
+_login_tokens = {}  # sha256(token) -> (username, expires_monotonic)
+_login_token_lock = threading.Lock()
+
+
+def _login_token_issue(username):
+    """Mint a single-use login token for username. Returns the plaintext."""
+    tok = secrets.token_urlsafe(32)
+    with _login_token_lock:
+        _login_tokens[_device_token_hash(tok)] = (
+            username, time.monotonic() + _LOGIN_TOKEN_TTL)
+    return tok
+
+
+def _login_token_redeem(token):
+    """Consume a login token (single-use). Returns the username or None."""
+    h = _device_token_hash(token or "")
+    with _login_token_lock:
+        rec = _login_tokens.pop(h, None)
+    if not rec:
+        return None
+    username, exp = rec
+    return username if time.monotonic() < exp else None
+
+
 def _owner_username_of(users):
     for name, rec in users.items():
         if isinstance(rec, dict) and rec.get("is_owner"):
@@ -1595,7 +1710,7 @@ def _vault_swap_custom_tiles(want_tids):
 
 def _vault_fresh_state(vault_id):
     """First touch this process: blank objects, then load from the vault dir."""
-    global _active_vault, _active_custom_tids, _events
+    global _active_vault, _active_custom_tids, _events, _current_map
     _active_vault = vault_id  # path helpers route here from this point on
     # v5.27: the import-time legacy load registered the top-level shelf in
     # the shared AssetManager; those files were migrated into a vault (or
@@ -1659,16 +1774,25 @@ def _vault_fresh_state(vault_id):
     g["_recovery"] = RecoverySupervisor(g["_recovery_store"]) \
         if g["_recovery_store"] else None
     # map: this vault's save, else a fresh blank (never another vault's map)
-    p = os.path.join(vdir, DEFAULT_SAVE)
+    # v6.5: a newer per-map autosave resumes instead — same file the loop
+    # writes, so a restart picks up where the last session left off.
+    # v6.5.1 (C1/H1): only the grid + rules/portals resume from the
+    # autosave — the sidecars it never writes load from DEFAULT_SAVE
+    # below, or a restart after any autosave wipes them.
+    src = _prefer_autosave(DEFAULT_SAVE) or DEFAULT_SAVE
+    p = os.path.join(vdir, src)
     if os.path.exists(p) and world.load(p):
-        print(f"[vault] {vault_id}: resumed {DEFAULT_SAVE}")
+        print(f"[vault] {vault_id}: resumed {src}"
+              + (" (autosave)" if src != DEFAULT_SAVE else ""))
     else:
         print(f"[vault] {vault_id}: fresh map {world.width}x{world.height}")
     _load_custom_tiles()  # shared part is one-shot; local part reads this vault
     _active_custom_tids = {int(e["id"]) for e in _custom_tiles
                            if str(e.get("id", "")).isdigit()}
     _load_patrols()
-    _load_rules(DEFAULT_SAVE)
+    _load_rules(src)
+    # v6.5.1 (C1/H1): these sidecars are NOT written by the autosave, so
+    # they load from the canonical map name — never from the autosave.
     _load_traits(DEFAULT_SAVE)
     _load_names(DEFAULT_SAVE)
     _load_missions(DEFAULT_SAVE)
@@ -1677,8 +1801,9 @@ def _vault_fresh_state(vault_id):
     _seed_weapon_subcategory()  # v5.35: Phase 2 — Weapons chip from gear
     _load_npcs(DEFAULT_SAVE)
     _load_gear(DEFAULT_SAVE)
-    _load_portals(DEFAULT_SAVE)  # v5.29: this map's pocket links (or none)
+    _load_portals(src)  # v5.29: this map's pocket links (or none)
     _load_neighbors(DEFAULT_SAVE)  # v5.42: this map's edge links (or none)
+    _current_map = DEFAULT_SAVE  # v6.5: identity stays on the main file
     _vault_stash_current()
 
 
@@ -1871,6 +1996,190 @@ def _vault_id_for(username):
         return _COMMONS_VAULT
     return username
 
+# ---- v6.5: friend codes + map sharing --------------------------------------
+# Checklist item 9: players invite each other with a short human-readable
+# code, become friends, and share maps. Two code kinds:
+#   * "friend" — redeem it and the two accounts become friends (mutual).
+#   * "map" — redeem it and you become friends AND get the map:
+#       - a map from the sharer's PRIVATE vault arrives as a COPY in your
+#         private vault (your own file — your edits never touch theirs);
+#       - a map from the COMMONS vault is a JOIN: your world switches to
+#         the Commons and the shared map opens (live MMO presence in
+#         mmorpg maps; shared-turns building in any Commons map).
+# Direct shares skip the code: once you're friends, either side can send a
+# map straight to the other (POST /api/friends/share). A copy share always
+# lands in the recipient's PRIVATE vault; a Commons map shared directly is
+# a join pointer — the friend opens it when they choose (no silent world
+# flip; only a code redeem the friend performs themselves flips theirs).
+#
+# Why a COPY and not a live shared grant: the vault model keeps one live
+# map per vault in module globals, swapped under _vault_lock. Two vaults
+# sharing one live map would diverge in memory and clobber each other on
+# save. The Commons already IS the live-shared world — that is what a join
+# uses. A copy is the bundle-sharing model (map + sidecars travel together)
+# done server-side, with no file handoff: the copy reads the sharer's vault
+# files directly and writes the recipient's, touching no globals, so
+# neither player's live state is disturbed.
+#
+# Codes are invitations, not credentials: single-use, 7-day expiry,
+# revocable by the issuer while unredeemed, and NEVER a login (the login
+# path never looks at them). Only the SHA-256 hash is stored (like the 2FA
+# recovery hashes) — a leaked friends.json hands out no live codes. The
+# code value is shown once, at generation, and never logged.
+_FRIENDS_FILE = os.path.join(SCRIPT_DIR, "friends.json")
+_FRIEND_CODE_TTL = 7 * 86400           # codes live 7 days, then refuse
+_FRIEND_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # 31 chars, no 0/O/1/I/L
+_FRIEND_CODE_LEN = 8                   # displayed as XXXX-XXXX
+_FRIENDS_MAX_CODES = 10                # live codes per user (bounds store growth)
+_friends_lock = threading.RLock()
+
+
+def _friends_empty():
+    return {"codes": {}, "friends": {}, "shares": []}
+
+
+def _friends_save(store):
+    """Atomically persist the friends store, restricted like users.json."""
+    with _friends_lock:
+        tmp = _FRIENDS_FILE + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(store, f, indent=1)
+        _protect_private_file(tmp)
+        os.replace(tmp, _FRIENDS_FILE)
+        _protect_private_file(_FRIENDS_FILE)
+
+
+def _friends_load():
+    """Load the friends store; missing/corrupt reads as empty. Expired
+    codes are pruned (and the prune persisted) so a dead code can never
+    be redeemed. Callers hold _vault_lock; _friends_lock guards
+    standalone use."""
+    with _friends_lock:
+        try:
+            with open(_FRIENDS_FILE, encoding="utf-8") as f:
+                store = json.load(f)
+            if not isinstance(store, dict):
+                return _friends_empty()
+        except (OSError, ValueError):
+            return _friends_empty()
+        store.setdefault("codes", {})
+        store.setdefault("friends", {})
+        store.setdefault("shares", [])
+        if not isinstance(store["codes"], dict):
+            store["codes"] = {}
+        if not isinstance(store["friends"], dict):
+            store["friends"] = {}
+        if not isinstance(store["shares"], list):
+            store["shares"] = []
+        now = time.time()
+        live = {k: v for k, v in store["codes"].items()
+                if isinstance(v, dict)
+                and isinstance(v.get("expires"), (int, float))
+                and v["expires"] > now}
+        if len(live) != len(store["codes"]):
+            store["codes"] = live
+            _friends_save(store)
+        return store
+
+
+def _friend_code_new():
+    """A fresh code, display form XXXX-XXXX."""
+    raw = "".join(secrets.choice(_FRIEND_CODE_ALPHABET)
+                  for _ in range(_FRIEND_CODE_LEN))
+    return raw[:4] + "-" + raw[4:]
+
+
+def _friend_code_norm(raw):
+    """Uppercase, strip dashes/spaces; None unless 8 alphabet chars."""
+    if not isinstance(raw, str):
+        return None
+    c = re.sub(r"[^A-Za-z0-9]", "", raw).upper()
+    if len(c) != _FRIEND_CODE_LEN:
+        return None
+    if any(ch not in _FRIEND_CODE_ALPHABET for ch in c):
+        return None
+    return c
+
+
+def _friend_code_hash(normed):
+    """SHA-256 of the normalized code — the only form ever stored."""
+    return hashlib.sha256(normed.encode("utf-8")).hexdigest()
+
+
+def _friends_are_friends(store, a, b):
+    fl = store.get("friends") or {}
+    return b in (fl.get(a) or [])
+
+
+def _friends_add(store, a, b):
+    """Mutual friendship; idempotent."""
+    fl = store.setdefault("friends", {})
+    for x, y in ((a, b), (b, a)):
+        lst = fl.setdefault(x, [])
+        if y not in lst:
+            lst.append(y)
+
+
+def _friends_remove(store, a, b):
+    """Mutual unfriend; removing a non-friend is a no-op."""
+    fl = store.get("friends") or {}
+    for x, y in ((a, b), (b, a)):
+        lst = fl.get(x) or []
+        if y in lst:
+            lst.remove(y)
+
+
+def _friends_copy_map(from_vault, file, to_user, from_user):
+    """Copy a map + its sidecars from one vault dir into another user's
+    PRIVATE vault, as a fresh unique file (<base>-from-<sharer>.json).
+    File-level only — touches no vault globals, so neither player's live
+    state is disturbed, and it works whatever world either player is in.
+    The copy is byte-identical (kind, description, sidecars all ride
+    along); attribution lives in the shares record, not the file.
+    Returns (ok, new_file | error)."""
+    if from_vault != _COMMONS_VAULT and not _valid_username(from_vault):
+        return False, "bad source vault"
+    if not _valid_username(to_user) or not _valid_username(from_user):
+        return False, "bad username"
+    file = _safe_name(file)
+    if not file or not file.endswith(".json"):
+        return False, "only .json maps can be shared"
+    src_dir = _vault_dir_for(from_vault)
+    if not os.path.isfile(os.path.join(src_dir, file)):
+        return False, "map not found"
+    dst_dir = _user_vault_dir(to_user)
+    os.makedirs(dst_dir, exist_ok=True)
+    base = file[:-5]
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "-", base).strip("-") or "shared-map"
+    cand_base = f"{stem}-from-{from_user}"
+    candidate, i = cand_base + ".json", 2
+    while os.path.exists(os.path.join(dst_dir, candidate)):
+        candidate, i = f"{cand_base}-{i}.json", i + 1
+    # The whole map travels, not just the grid: every sidecar the picker
+    # hides (_SIDECAR_SUFFIXES — the full set; _BUNDLE_EXTS omits
+    # neighbors and birth, but a server-side copy can afford the whole map).
+    todo = [(file, candidate)]
+    for ext in _SIDECAR_SUFFIXES:
+        sfn = base + ext
+        if os.path.isfile(os.path.join(src_dir, sfn)):
+            todo.append((sfn, candidate[:-5] + ext))
+    wrote = []
+    try:
+        for sfn, dfn in todo:
+            shutil.copy2(os.path.join(src_dir, sfn),
+                          os.path.join(dst_dir, dfn))
+            wrote.append(dfn)
+    except OSError as e:
+        for dfn in wrote:
+            try:
+                os.remove(os.path.join(dst_dir, dfn))
+            except OSError:
+                pass
+        return False, f"copy failed: {e}"
+    return True, candidate
+
+
 # PUBLIC_MODE / PUBLIC_WRITE_KEY are set in __main__ (--public / --share-key= / $CRUMBS_SHARE_KEY).
 MAX_JSON_BYTES = 16 * 1024 * 1024   # ordinary API requests
 BUG_REPORT_DIR = "bug-reports"          # v5.63: player feedback lands here
@@ -1956,6 +2265,65 @@ def _login_rate(ip):
         arr.append(now)
         _rl_buckets[("LOGIN", ip)] = arr
         return True, limit - len(arr), 0
+
+# ---- Command Center Stage 2: presence --------------------------------------
+# In-memory last_seen per authenticated user, recorded on each authed
+# /api/* request (see _auth_activate). No file writes; a restart clears
+# it, which is correct — nobody is "online" across a restart until they
+# poll again. World is resolved at read time, not stored here.
+_presence_seen = {}  # username -> last_seen epoch seconds
+_presence_lock = threading.Lock()
+
+
+def _presence_touch(username):
+    """Record an authenticated sighting (in-memory only)."""
+    if not username:
+        return
+    with _presence_lock:
+        _presence_seen[username] = int(time.time())
+
+# ---- v6.5 (MMORPG stage 1): live presence + positions -----------------------
+# In-memory only, like _presence_seen above: a restart clears it, and a
+# closed tab vanishes on its own when its 30 s TTL expires. Rooms are
+# keyed (vault_id, map file) -- the vault comes from the authenticated
+# session, never from the request, so two players in the Commons share a
+# room while two players in private vaults can never see each other even
+# when their maps share a filename. This state NEVER touches _vault_lock:
+# the MMO endpoints dispatch before the lock (Melody precedent, Repair
+# Law 17), so sync traffic stays fast while paint/save requests serialize.
+_MMO_TTL = 30            # seconds without a position tick before a player drops out
+_MMO_FACINGS = ("down", "up", "left", "right")
+_mmo_lock = threading.Lock()
+_mmo_rooms = {}          # (vault_id, map_file) -> {username: {...}}
+
+
+def _mmo_prune(room, now):
+    """Drop entries older than _MMO_TTL from one room dict (in place)."""
+    for user in [u for u, p in room.items()
+                 if now - p.get("seen", 0) > _MMO_TTL]:
+        del room[user]
+
+
+def _mmo_snapshot(vault_id, map_file, exclude=None):
+    """Live players in a room, freshest first, caller excluded. Each entry
+    is {user, x, y, hero_tile, facing, seen_age} -- usernames only, no
+    session material, no vault paths."""
+    now = time.time()
+    with _mmo_lock:
+        room = _mmo_rooms.get((vault_id, map_file))
+        if not room:
+            return []
+        _mmo_prune(room, now)
+        out = []
+        for user in sorted(room):
+            if user == exclude:
+                continue
+            p = room[user]
+            out.append({"user": user, "x": p["x"], "y": p["y"],
+                        "hero_tile": p.get("hero_tile"),
+                        "facing": p.get("facing", "down"),
+                        "seen_age": round(now - p.get("seen", now), 1)})
+        return out
 
 # ---- v5.31: Melody brain-spending rate limits --------------------------------
 # Per-user sliding windows on the endpoints that spend Lloyd's model money.
@@ -2093,16 +2461,30 @@ def _custom_public(entry):
 
 # v5.37: animator FX — per-tile color/action/magic, validated server-side
 # (never trust the client alone). All-default input erases (returns None).
-FX_ACTS = ("none", "bounce", "float", "pulse", "shake", "alive")
+# pre-launch: learned motion styles — flight/glide from the GLB clips
+# (Fly_Flap 0.75 s, Fly_Glide 2.00 s), leap/dash from the Godot player
+# (leap 927 px at 450 px/s, dash 900 px/s), victory/swim/run from the
+# art-tools pose recipes. A 2D tile cannot flap wings it does not have;
+# each style is the MOTION (bob, arc, burst, sway) applied to the sprite.
+FX_ACTS = ("none", "bounce", "float", "pulse", "shake", "alive",
+           "flight", "glide", "leap", "dash", "victory", "swim", "run")
 # v5.43: animation states — Rive-style states with transitions, shared by the
 # beginner presets and the advanced animator (one data model, never forked).
-ANIM_STATES = ("idle", "walk", "sleep", "talk", "hurt", "magic")
+# pre-launch: "swim" joins the server list — the client already had it
+# (editor.html ANIM_STATES) and the server was silently dropping swim
+# states on save. Flight/glide/leap/dash/victory/run are MOTIONS (acts),
+# not states: no driver ever selects them as a behaviour slot, so they
+# live in FX_ACTS/ANIM_PRESETS and dress any state.
+ANIM_STATES = ("idle", "walk", "sleep", "talk", "hurt", "magic", "swim")
 # v5.43: beginner preset motions (the cards in the Animation menu).
-ANIM_PRESETS = ("alive", "bounce", "float", "pulse", "shake", "magic")
+ANIM_PRESETS = ("alive", "bounce", "float", "pulse", "shake", "magic",
+                "flight", "glide", "leap", "dash", "victory", "swim", "run")
 # v5.44: FX layer kinds — non-destructive, stackable effects above a state's
 # base frames. "aura" is the reusable Magic Aura renderer (never hand-painted
 # frames); the rest are the same motion vocabulary as the base act.
-FX_LAYER_KINDS = ("bounce", "float", "pulse", "shake", "aura")
+FX_LAYER_KINDS = ("bounce", "float", "pulse", "shake",
+                  "flight", "glide", "leap", "dash", "victory",
+                  "swim", "run", "aura")
 FX_LAYER_MAX = 8
 
 
@@ -2981,6 +3363,27 @@ def _apply_hsb_pil(img, hue, sat, bri):
     return f
 
 
+def _motion_xform(img, ox, oy, scx, scy, rot_deg):
+    """Rotate (deg, about center), scale, then translate — the shared
+    compose step for the learned motion styles (flight/glide/leap/dash/
+    victory/swim/run). Center-anchored, mirroring the client's
+    drawFxParams (which transforms about the tile center). Returns a
+    same-size RGBA cell; a zero transform returns the frame untouched
+    (so amp 0 stays a no-op)."""
+    img = img.convert("RGBA")
+    w, h = img.size
+    if rot_deg:
+        img = img.rotate(rot_deg, core.Image.Resampling.BILINEAR,
+                         expand=False)
+    nw, nh = max(1, round(w * scx)), max(1, round(h * scy))
+    if (nw, nh) != (w, h):
+        img = img.resize((nw, nh), core.Image.Resampling.BILINEAR)
+    cell = core.Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    cell.paste(img, ((w - nw) // 2 + int(round(ox)),
+                     (h - nh) // 2 + int(round(oy))), img)
+    return cell
+
+
 def _apply_act_transform(img, act, amp, phase):
     """v5.44: one preset's motion as a pure function of a frame + loop phase
     (0..1). Extracted from _tween_frames so the export renderer, FX layers,
@@ -3020,6 +3423,54 @@ def _apply_act_transform(img, act, amp, phase):
         nw, nh = max(1, round(w * sc)), max(1, round(h * sc))
         r = img.resize((nw, nh), core.Image.Resampling.BILINEAR)
         cell.paste(r, ((w - nw) // 2, (h - nh) // 2), r)
+    elif act == "flight":
+        # Fly_Flap (0.75 s clip): hover lift + a double-flap bob,
+        # wingbeat breathing, a slight banking sway
+        oy = -(0.08 + 0.05 * math.sin(2 * ph)) * h * k
+        sc = 1 + 0.02 * k * math.sin(2 * ph)
+        cell = _motion_xform(img, 0, oy, sc, sc, 2 * k * math.sin(ph))
+    elif act == "glide":
+        # Fly_Glide (2.00 s clip): sustained spread-wing drift — slow
+        # lift, forward-back drift, banking tilt
+        oy = -(0.06 + 0.03 * math.sin(ph)) * h * k
+        ox = 0.04 * w * k * math.sin(ph)
+        cell = _motion_xform(img, ox, oy, 1, 1, 3 * k * math.sin(ph))
+    elif act == "leap":
+        # Godot leap (927 px at 450 px/s, apex 309 px): one arc per
+        # loop, nose up in flight, squash on landing
+        arc = math.sin(math.pi * phase)
+        oy = -arc * 0.22 * h * k
+        land = max(0.0, math.cos(ph))
+        cell = _motion_xform(img, 0, oy, 1 + 0.06 * k * land,
+                             1 - 0.08 * k * land, -4 * k * arc)
+    elif act == "dash":
+        # Godot battle dash (900 px/s burst): a fast forward lunge in
+        # the first 40% of the loop, stretched long, then still
+        e = (0.5 - 0.5 * math.cos(2 * math.pi * phase / 0.4)
+             if phase < 0.4 else 0.0)
+        cell = _motion_xform(img, e * 0.10 * w * k, 0,
+                             1 + 0.12 * k * e, 1 - 0.08 * k * e,
+                             3 * k * e)
+    elif act == "victory":
+        # rear-up celebration: rises tall at the apex, sways side to side
+        hv = 0.5 - 0.5 * math.cos(ph)
+        oy = -hv * 0.12 * h * k
+        ox = 0.03 * w * k * math.sin(2 * ph)
+        cell = _motion_xform(img, ox, oy, 1 - 0.04 * k * hv,
+                             1 + 0.10 * k * hv, 5 * k * math.sin(ph))
+    elif act == "swim":
+        # undulation: a slow horizontal wave with a body roll
+        ox = 0.05 * w * k * math.sin(ph)
+        oy = -0.02 * h * k * math.sin(2 * ph)
+        cell = _motion_xform(img, ox, oy,
+                             1 + 0.03 * k * math.sin(2 * ph), 1,
+                             5 * k * math.sin(ph))
+    elif act == "run":
+        # Walk mid-stride + forward lean: quick double bob, leaning in
+        oy = -abs(math.sin(2 * ph)) * 0.06 * h * k
+        cell = _motion_xform(img, 0, oy,
+                             1 + 0.04 * k * math.sin(2 * ph), 1,
+                             4 * k + 2 * k * math.sin(2 * ph))
     else:  # "none" and anything unknown: the frame, untouched
         cell.paste(img, (0, 0), img)
     return cell
@@ -3052,7 +3503,7 @@ def _apply_fx_layers(img, layers, phase):
         kind = l.get("kind")
         if kind == "aura":
             out = _aura_layer(out, l.get("magic"), l.get("amp", 70), phase)
-        elif kind in ("bounce", "float", "pulse", "shake"):
+        elif kind in FX_LAYER_KINDS and kind != "aura":
             out = _apply_act_transform(out, kind, l.get("amp", 70), phase)
     return out
 
@@ -4521,19 +4972,35 @@ def _melody_player_save(state):
 
 
 # v5.61: split-brain — query Melody Prime via the proxy backend.
+# v6.4.14+ (2026-11-18): also speaks local Ollama — MELODY_BRAIN=ollama
+# goes straight to Lloyd's own weights, no Prime in the path.
 # Best-effort: returns reply text, or None if the brain is unavailable.
 # Never raises, never logs the token. The game works fine without a brain.
-# Operator setup: MELODY_BRAIN=proxy, MELODY_PROXY_URL=<https://.../chat>,
+# Operator setup (proxy): MELODY_BRAIN=proxy, MELODY_PROXY_URL=<https://.../chat>,
 # MELODY_PROXY_TOKEN=<64-hex bearer token> in the server environment.
+# Operator setup (ollama): MELODY_BRAIN=ollama,
+# MELODY_BRAIN_BASE=<http://127.0.0.1:11434/v1>, MELODY_MODEL=<melody-c1>
 _MELODY_PROXY_TIMEOUT = 8  # seconds; the game must never hang on the brain
 
 def melody_brain_chat(messages, system=None):
-    """Query Melody Prime through the proxy. Returns reply text or None."""
-    if os.environ.get("MELODY_BRAIN", "").strip().lower() != "proxy":
-        return None
-    url = (os.environ.get("MELODY_PROXY_URL") or "").strip().rstrip("/")
-    token = (os.environ.get("MELODY_PROXY_TOKEN") or "").strip()
-    if not url or not token:
+    """Query Melody's brain (Prime proxy or local Ollama). Returns reply text or None."""
+    mode = os.environ.get("MELODY_BRAIN", "").strip().lower()
+    if mode == "proxy":
+        url = (os.environ.get("MELODY_PROXY_URL") or "").strip().rstrip("/")
+        token = (os.environ.get("MELODY_PROXY_TOKEN") or "").strip()
+        if not url or not token:
+            return None
+        model = os.environ.get("MELODY_PROXY_MODEL") or "melody-prime"
+        headers = {"Content-Type": "application/json",
+                   "Authorization": "Bearer " + token,
+                   "User-Agent": "crumbs-hud/5.61"}
+    elif mode == "ollama":
+        base = (os.environ.get("MELODY_BRAIN_BASE") or "http://127.0.0.1:11434/v1").strip().rstrip("/")
+        url = base + "/chat/completions"
+        model = os.environ.get("MELODY_MODEL") or "melody-c1"
+        headers = {"Content-Type": "application/json",
+                   "User-Agent": "crumbs-hud/5.61"}
+    else:
         return None
     msgs = []
     if system:
@@ -4544,15 +5011,12 @@ def melody_brain_chat(messages, system=None):
                          "content": str(m["content"])[:4000]})
     if not msgs:
         return None
-    payload = {"model": os.environ.get("MELODY_PROXY_MODEL", "melody-prime"),
+    payload = {"model": model,
                "messages": msgs, "temperature": 0.7, "max_tokens": 300}
     try:
         data = json.dumps(payload).encode()
         req = urllib.request.Request(
-            url, data=data,
-            headers={"Content-Type": "application/json",
-                     "Authorization": "Bearer " + token,
-                     "User-Agent": "crumbs-hud/5.61"})
+            url, data=data, headers=headers)
         with urllib.request.urlopen(req,
                                     timeout=_MELODY_PROXY_TIMEOUT) as resp:
             body = json.load(resp)
@@ -5098,6 +5562,34 @@ def _record_runtime_error(method, path, exc, tb):
 def _log_event(msg):
     _events.append({"t": time.strftime("%H:%M:%S"), "msg": str(msg)[:160]})
 
+
+# -- login-security package: failed-attempt logging --------------------------
+_AUTH_FAIL_LOG = os.path.join(SCRIPT_DIR, "logs", "auth-failures.jsonl")
+_auth_fail_lock = threading.Lock()
+
+
+def _log_auth_failure(ip, username, reason, tries_left=None, path=""):
+    """Log one failed auth attempt: one JSON line in
+    logs/auth-failures.jsonl (time, IP, username attempted, reason,
+    tries_left, endpoint) + the in-memory event log (visible in /api/log).
+    NEVER logs a password or code value. Logging must never break login —
+    all file errors are swallowed."""
+    rec = {"t": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+           "ip": str(ip or "?")[:64],
+           "username": str(username or "")[:64],
+           "reason": reason,
+           "path": path}
+    if tries_left is not None:
+        rec["tries_left"] = tries_left
+    try:
+        os.makedirs(os.path.dirname(_AUTH_FAIL_LOG), exist_ok=True)
+        with _auth_fail_lock:
+            with open(_AUTH_FAIL_LOG, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
+    _log_event(f"auth failure: {username or '?'} ({reason}) from {ip}")
+
 def _map_png(scale=4, data=None, objects=None, w=None, h=None,
              max_dim=EXPORT_MAX_DIM):
     """Composite tiles + objects layers into a PIL image. None without Pillow.
@@ -5208,40 +5700,70 @@ def _validate_map():
                                   f"(expected {world.width}x{world.height}); "
                                   "re-save the map to repair it."})
             return issues
-    sx, sy = _find_spawn()
-    if not _walkable(sx, sy):
-        issues.append({"kind": "no_spawn", "msg": "No walkable spawn point found."})
-    else:
-        seen = {(sx, sy)}
-        dq = deque([(sx, sy)])
-        hg = core.height_grid(world)  # v5.10: reachability obeys climb limits
-        while dq:
-            cx, cy = dq.popleft()
-            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                nx, ny = cx + dx, cy + dy
-                if (0 <= nx < world.width and 0 <= ny < world.height
-                        and (nx, ny) not in seen and _walkable(nx, ny)
-                        and hg[ny][nx] - hg[cy][cx] <= 1):
-                    seen.add((nx, ny))
-                    dq.append((nx, ny))
-        unreachable = sum(
-            1 for y in range(world.height) for x in range(world.width)
-            if world.data[y][x] and not world.collision_layer[y][x]
-            and (x, y) not in seen)
-        if unreachable:
-            issues.append({"kind": "unreachable",
-                           "msg": f"{unreachable} floor tile(s) can't be reached from spawn."})
-    bad = sum(
-        1 for y in range(world.height) for x in range(world.width)
-        for tid in (world.data[y][x], core.obj_tid(world.object_layer[y][x]))
-        if tid and tid not in assets.tiles)
+    # v6.4.15 (#18 break round 1): degenerate cell data (a hand-edited
+    # list where a tile id belongs) makes the tile lookups under
+    # _find_spawn/_walkable/height_grid throw. Validation must still
+    # report — skip the spawn/reachability checks and fall through
+    # to the bad-tile scan, which handles such cells. Sane maps take
+    # the identical path as before.
+    try:
+        sx, sy = _find_spawn()
+        if not _walkable(sx, sy):
+            issues.append({"kind": "no_spawn", "msg": "No walkable spawn point found."})
+        else:
+            seen = {(sx, sy)}
+            dq = deque([(sx, sy)])
+            hg = core.height_grid(world)  # v5.10: reachability obeys climb limits
+            while dq:
+                cx, cy = dq.popleft()
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    nx, ny = cx + dx, cy + dy
+                    if (0 <= nx < world.width and 0 <= ny < world.height
+                            and (nx, ny) not in seen and _walkable(nx, ny)
+                            and hg[ny][nx] - hg[cy][cx] <= 1):
+                        seen.add((nx, ny))
+                        dq.append((nx, ny))
+            unreachable = sum(
+                1 for y in range(world.height) for x in range(world.width)
+                if world.data[y][x] and not world.collision_layer[y][x]
+                and (x, y) not in seen)
+            if unreachable:
+                issues.append({"kind": "unreachable",
+                               "msg": f"{unreachable} floor tile(s) can't be reached from spawn."})
+    except Exception:
+        pass   # degenerate cell data — the bad-tile scan below still reports
+    # v6.4.15 (#18): the count alone left the player nothing to act on —
+    # the issue now also carries WHICH ids are missing (unique,
+    # first-seen order, capped at 20) and sample positions (capped at
+    # 20). kind/msg are unchanged, so old clients read it as before.
+    bad = 0
+    bad_tids = []
+    bad_cells = []
+    for y in range(world.height):
+        for x in range(world.width):
+            for _layer, tid in (("tiles", world.data[y][x]),
+                                ("objects", core.obj_tid(world.object_layer[y][x]))):
+                if not tid:
+                    continue
+                try:
+                    _missing = tid not in assets.tiles
+                except TypeError:
+                    _missing = True   # an unhashable id can't be a known tile
+                if not _missing:
+                    continue
+                bad += 1
+                if tid not in bad_tids and len(bad_tids) < 20:
+                    bad_tids.append(tid)
+                if len(bad_cells) < 20:
+                    bad_cells.append({"x": x, "y": y, "layer": _layer, "tid": tid})
     if bad:
         issues.append({"kind": "bad_tile",
-                       "msg": f"{bad} cell(s) reference missing tile ids."})
+                       "msg": f"{bad} cell(s) reference missing tile ids.",
+                       "count": bad, "tids": bad_tids, "cells": bad_cells})
     return issues
 
 _NON_MAPS = {"custom_tiles.json", "sprite_library.json", "shared_library.json",
-             "hud_patrols.json", "users.json"}
+             "hud_patrols.json", "users.json", "friends.json"}
 
 def _legacy_csv_dimensions(path):
     """Return dimensions for a valid, bounded legacy CSV map; otherwise None."""
@@ -5269,6 +5791,78 @@ def _safe_name(name):
     """Basename-only map filenames; no path traversal."""
     name = os.path.basename(str(name or "")).strip()
     return name if name else None
+
+
+def _bad_map_name(name):
+    """v6.4.22 (#17): True when a map filename can never be used —
+    control characters (a NUL makes os.rename raise), dot names, or
+    a name too long for the filesystem. Unicode letters are fine.
+    Manager endpoints check this after _safe_name so a forged name
+    gets a plain refusal instead of a 500."""
+    if not isinstance(name, str) or not name:
+        return True
+    if name in (".", ".."):
+        return True
+    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return True
+    try:
+        return len(name.encode("utf-8")) > 200
+    except UnicodeEncodeError:
+        return True
+
+
+# ---- v6.5: every new map starts at MAP_MAX (500x500) -------------------
+# Blank worlds already default to 500x500; the starter beginnings
+# (village/dungeon/maze) ship as 40x30 files and used to be copied as-is,
+# so a starter world started small. _expand_map_data grows a loaded map
+# dict to the target size, top-left anchored: the starter's own cells
+# keep their coordinates and the new ground is the map's default/empty
+# tile — the same fills WorldMap.__init__ uses (tile 0, no object, no
+# collision). Only layers the file actually carries are expanded; the
+# optional layers an old save lacks (height_override/semantic/hazard)
+# still load as empty grids, exactly as before. Never shrinks: a map
+# already at/above the target in a dimension keeps that dimension.
+# Per-cell grid fills, matching WorldMap.__init__ / load() defaults.
+_MAP_GRID_FILLS = {
+    "tiles": 0,
+    "objects": None,
+    "collision": False,
+    "height_override": None,  # v5.29 optional layer
+    "semantic": None,         # v5.46 optional layer
+    "hazard": False,          # v5.46 optional layer
+}
+
+
+def _expand_map_data(data, width, height):
+    """Expand a loaded map dict to (at least) width x height, top-left
+
+    anchored. Returns the same dict, mutated in place: width/height
+    updated and every per-cell grid it carries padded with its
+    default/empty fill. The top-left region is byte-identical to the
+    input; metadata (version, and anything else on the dict) is kept.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("map data must be a dict")
+    old_w = int(data.get("width", 0))
+    old_h = int(data.get("height", 0))
+    width = max(width, old_w)   # expand-only: never truncate a grid
+    height = max(height, old_h)
+    for key, fill in _MAP_GRID_FILLS.items():
+        grid = data.get(key)
+        if not isinstance(grid, list):
+            continue
+        rows = []
+        for y in range(height):
+            if y < len(grid) and isinstance(grid[y], list):
+                row = list(grid[y][:width])
+                row += [fill] * (width - len(row))
+            else:
+                row = [fill] * width
+            rows.append(row)
+        data[key] = rows
+    data["width"] = width
+    data["height"] = height
+    return data
 
 
 # ---- v5.29: pocket-map portals ---------------------------------------------
@@ -5371,28 +5965,75 @@ def _portal_at(x, y):
     return _portals.get(f"{x},{y}")
 
 
-def _switch_map(name, path):
+def _switch_map(name, path, force=False):
     """v5.29: one shared map-switch path for /api/load, portal warps, and
-    anything else that changes which file is live. Returns (ok, meta)."""
-    global _warp_guard
+    anything else that changes which file is live. Returns (ok, meta).
+    v6.5: when this map's autosave is newer, its grid + the sidecars the
+    autosave writes (rules, portals, birth log) load instead — but the
+    map's identity (_current_map) stays on `name`, so a manual Save still
+    writes the main file. v6.5.1 (C1/H1): the sidecars the autosave does
+    NOT write — traits, names, missions, items, npcs, neighbors — always
+    load from the canonical `name`. Loading them from the autosave name
+    read files that never exist, so a reload after any autosave wiped
+    them — permanently, once a later create overwrote the good on-disk
+    sidecar with the empty in-memory list.
+    v6.5.2 (C1/H2+M7): unsaved work is never silently discarded here.
+    Same map + dirty + not force -> no-op: (True, meta with noop=True),
+    no reload, undo stacks untouched — one player's load can no longer
+    wipe another player's unsaved paint in the shared Commons slot.
+    Different map + dirty -> the map being left is autosaved first, so
+    loading back restores the paint from the autosave. force=True reloads
+    and discards anyway — the explicit revert path (only /api/load
+    offers it). Portal warps and edge-crossings get the same guard: a
+    dirty warp used to discard unsaved paint silently; now it autosaves
+    first, and a same-map dirty warp skips the reload while the hero
+    still lands (callers proceed on ok=True)."""
+    global _warp_guard, _current_map
     _warp_guard = None  # a manual switch clears any pending warp landing
+    if not force and _save_state.get("dirty"):
+        if name == _current_map:
+            # v6.5.2 (C1/H2): already on this map with unsaved work —
+            # a reload would discard it (and, in the shared Commons
+            # slot, another player's). Report success, touch nothing:
+            # the warp guard above is already cleared, and _warp_to /
+            # _edge_cross still land the hero on ok=True.
+            print(f"[hud] load of '{name}' skipped: unsaved changes")
+            return True, {"width": world.width, "height": world.height,
+                          "rules": rules, "noop": True,
+                          "reason": "unsaved changes"}
+        # v6.5.2 (C1/M7): leaving a dirty map — autosave it first, so
+        # the paint survives the trip and loads back from the autosave.
+        # Same save-first the vault switch already does (_vault_activate).
+        try:
+            _save_now()
+        except Exception as e:
+            print(f"[hud] save-before-switch failed: {e}")
+    src = _prefer_autosave(name) or name
+    if src != name:
+        path = _vpath(src)
     ok = world.load(path) or world.load_csv(path)
     if not ok:
         return False, None
     history.undo_stack.clear()
     history.redo_stack.clear()
+    _save_state["dirty"] = False  # v6.4.18 (#15): a loaded map is saved state
+    _save_state["dirty_changes"] = 0  # v6.4.15 (#5): fresh map, fresh count
     _bump_grid_rev()  # v5.42.1: a different map's grids are live now
-    _load_rules(name)   # also sets _current_map = name
+    _load_rules(src)   # also sets _current_map = src
+    # v6.5.1 (C1/H1): these sidecars are NOT written by the autosave, so
+    # they load from the canonical map name — never from the autosave.
     _load_traits(name)
     _load_names(name)
     _load_missions(name)
     _load_items(name)
     _load_npcs(name)
-    _load_portals(name)  # v5.29
+    _load_portals(src)  # v5.29
     _load_neighbors(name)  # v5.42: edge links ride the map switch
-    _birth_load(name)  # v5.51: the birth-certificate edit log rides too
+    _birth_load(src)  # v5.51: the birth-certificate edit log rides too
     _mission_reconcile_patrols()
-    _log_event(f"loaded {name}")
+    _current_map = name  # v6.5: identity stays on the main file
+    _log_event(f"loaded {name}"
+               + (" (from autosave)" if src != name else ""))
     return True, {"width": world.width, "height": world.height,
                   "rules": rules}
 
@@ -5555,6 +6196,480 @@ def _map_sidecars(name):
                         ".neighbors.json", ".birth.json")]  # v5.12, v5.13, v5.29, v5.42, v5.51
 
 
+# ---- v6.4.18 (#15): named variants — arrangements of the same world -------
+# A variant is a snapshot of a map file + its sidecars, stored as sibling
+# files <base>.variant-<slug>.json in the owner's PRIVATE vault (local
+# mode: the one vault). The reserved ".variant-" infix keeps variants out
+# of /api/maps (skipped there), out of friend copies (they copy base +
+# canonical sidecars only), and out of _switch_map (loads name the real
+# map file). Rename moves a map's variants with it; delete trashes them
+# with it; duplicate starts variant-free. Save snapshots the map AS SAVED
+# (a dirty current map is refused — never a torn state). Load keeps the
+# pre-load arrangement as an auto variant ("before loading <name>"), so
+# the way back always exists.
+_VARIANT_MAX = 12          # variants per map (bounds vault growth)
+_VARIANT_NAME_MAX = 40     # display-name cap, honest error past it
+
+
+def _is_variant_file(name):
+    return ".variant-" in (name or "")
+
+
+def _variant_slug(name):
+    """Filesystem-safe variant slug, or None. Traversal, slashes, and
+    punctuation collapse away; a name with nothing safe left refuses."""
+    if not isinstance(name, str):
+        return None
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", name.strip()).strip("-_")
+    slug = re.sub(r"-{2,}", "-", slug).lower()
+    return slug or None
+
+
+def _variant_dir(username):
+    """Where variants live: the caller's private vault in public mode
+    (never the Commons — a variant save must not write shared ground),
+    the single vault in local mode."""
+    if PUBLIC_MODE and username:
+        return _user_vault_dir(username)
+    return _vault_base()
+
+
+def _variant_base(file):
+    return file[:-5] if file.endswith(".json") else file
+
+
+def _variant_files(vdir, base):
+    """{slug: main_path} for one map's variants in vdir."""
+    out = {}
+    try:
+        names = os.listdir(vdir)
+    except OSError:
+        return out
+    prefix = base + ".variant-"
+    for f in names:
+        if f.startswith(prefix) and f.endswith(".json") \
+                and not f.endswith(_SIDECAR_SUFFIXES):
+            slug = f[len(prefix):-5]
+            if slug and _variant_slug(slug) == slug:
+                out[slug] = os.path.join(vdir, f)
+    return out
+
+
+def _variant_meta(vdir, base, slug):
+    """Display name / created / dims for one variant (best-effort reads)."""
+    name, created = slug, 0
+    try:
+        meta = (json.load(open(os.path.join(
+            vdir, f"{base}.variant-{slug}.rules.json"))) or {}).get("meta") or {}
+        if isinstance(meta.get("variant_name"), str) and meta["variant_name"]:
+            name = meta["variant_name"][:_VARIANT_NAME_MAX]
+        if isinstance(meta.get("variant_created"), (int, float)):
+            created = int(meta["variant_created"])
+    except (OSError, ValueError):
+        pass
+    w = h = None
+    try:
+        m = json.load(open(os.path.join(vdir, f"{base}.variant-{slug}.json")))
+        w, h = m.get("width"), m.get("height")
+    except (OSError, ValueError):
+        pass
+    return {"name": name, "slug": slug, "created": created,
+            "width": w, "height": h}
+
+
+def _variant_snapshot_srcs(file):
+    """(abs_path, suffix) pairs capturing `file` AS SAVED in the active
+    vault, mirroring _switch_map: a newer autosave supplies the grid +
+    rules/portals/birth, canonical sidecars supply the rest."""
+    src = _prefer_autosave(file) or file
+    src_base = _variant_base(src)
+    base = _variant_base(file)
+    auto_exts = (".rules.json", ".portals.json", ".birth.json")
+    out = []
+    main = _vpath(src)
+    if os.path.isfile(main):
+        out.append((main, ""))
+    for ext in _SIDECAR_SUFFIXES:
+        p = _vpath((src_base if ext in auto_exts else base) + ext)
+        if os.path.isfile(p):
+            out.append((p, ext))
+    return out
+
+
+def _variant_write(vdir, base, slug, display, srcs):
+    """Copy srcs into the variant slot; stamp its rules meta. Rolls back
+    partial writes. Returns (ok, error)."""
+    os.makedirs(vdir, exist_ok=True)
+    stem = f"{base}.variant-{slug}"
+    wrote = []
+    try:
+        for src_path, ext in srcs:
+            dst = os.path.join(vdir, stem + (ext or ".json"))
+            tmp = dst + ".vtmp"
+            shutil.copy2(src_path, tmp)
+            os.replace(tmp, dst)
+            wrote.append(dst)
+        have = {(ext or ".json") for _sp, ext in srcs}
+        for ext in (".json",) + _SIDECAR_SUFFIXES:
+            if ext not in have and ext != ".rules.json":
+                stale = os.path.join(vdir, stem + ext)
+                if os.path.isfile(stale):
+                    os.remove(stale)
+        rp = os.path.join(vdir, stem + ".rules.json")
+        try:
+            rules_doc = json.load(open(rp))
+            if not isinstance(rules_doc, dict):
+                rules_doc = {}
+        except (OSError, ValueError):
+            rules_doc = {}
+        meta = rules_doc.get("meta") if isinstance(rules_doc.get("meta"), dict) else {}
+        meta = dict(meta)
+        meta.update({"variant_name": display, "variant_of": base + ".json",
+                     "variant_created": int(time.time())})
+        rules_doc["meta"] = meta
+        with open(rp, "w", encoding="utf-8") as f:
+            json.dump(rules_doc, f)
+        if rp not in wrote:
+            wrote.append(rp)
+    except OSError as e:
+        for p in wrote:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        return False, f"couldn't save the variant: {e}"
+    return True, None
+
+
+def _variant_valid_map(path):
+    """True when path parses as a loadable map shape (the load gate:
+    a damaged variant must refuse before anything is touched).
+    Stricter than WorldMap.load, which silently blanks malformed
+    layers — a variant must arrive whole or not at all."""
+    try:
+        m = json.load(open(path, encoding="utf-8"))
+        if not isinstance(m, dict):
+            return False
+        w, h = m["width"], m["height"]
+        if isinstance(w, bool) or isinstance(h, bool):
+            return False
+        w, h = int(w), int(h)
+        if not (1 <= w <= GROW_MAX and 1 <= h <= GROW_MAX):
+            return False
+        cell_ok = {
+            "tiles": lambda v: v is None or isinstance(v, int),
+            "objects": lambda v: v is None or isinstance(v, (int, dict)),
+            "collision": lambda v: v is None or isinstance(v, (bool, int)),
+        }
+        for key in ("tiles", "objects", "collision",
+                    "height_override", "semantic", "hazard"):
+            grid = m.get(key)
+            if grid is None:
+                if key == "tiles":
+                    return False
+                continue
+            if not isinstance(grid, list) or len(grid) != h:
+                return False
+            ok = cell_ok.get(key)
+            for row in grid:
+                if not isinstance(row, list) or len(row) != w:
+                    return False
+                if ok and any(not ok(v) for v in row):
+                    return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _variant_sidecars_parse(vdir, base, slug):
+    """Every sidecar present in the variant slot must parse as JSON."""
+    stem = f"{base}.variant-{slug}"
+    for ext in _SIDECAR_SUFFIXES:
+        p = os.path.join(vdir, stem + ext)
+        if os.path.isfile(p):
+            try:
+                json.load(open(p, encoding="utf-8"))
+            except (OSError, ValueError):
+                return False
+    return True
+
+
+# ---- v6.4.23 (#10): copy a room between worlds -----------------------------
+# A rectangular section of the OPEN world (ground + objects + collision,
+# plus per-instance names and whole patrol routes that fit inside it) is
+# held in a per-player server clipboard and pasted into the open world at
+# an anchor cell as ONE undo step. The clipboard is keyed by player (never
+# by request input), so it survives switching worlds and is shared by the
+# player's tabs; it lives in memory only and does not survive a server
+# restart. Copy reads the live open world (unsaved edits included) — the
+# client says so plainly. Paste preflights every tile/object id against
+# the target vault's tiles (builtins + the caller's custom library, which
+# is exactly what `assets` holds under _auth_activate): unmatched ids are
+# reported (ids + counts, the #18 bad_tile pattern) and applied only after
+# an explicit confirm, with the skipped set reported — never silently
+# dropped, never half-applied. Pasting into a Commons world goes through
+# the same vault activation as paint/bulk, so it follows that world's
+# existing edit permissions exactly; there is no second write path.
+_ROOM_MAX_CELLS = 2500     # section cap (50x50) — refused plainly past it
+_room_clipboards = {}      # player key -> clipboard dict (memory only)
+_room_clip_lock = threading.Lock()
+
+
+def _room_key_for(handler):
+    """Clipboard owner key from the session, never from the request."""
+    if not PUBLIC_MODE:
+        return "local"
+    user = handler._session_user()
+    if user:
+        return user
+    if handler._write_key_ok():
+        return _owner_username() or "local"
+    return None
+
+
+def _room_layers_sane():
+    """The three copied layers must have the map's shape (the #18 guard)."""
+    for layer in (world.data, world.object_layer, world.collision_layer):
+        if (not isinstance(layer, list) or len(layer) != world.height
+                or any(not isinstance(r, list) or len(r) != world.width
+                       for r in layer)):
+            return False
+    return True
+
+
+def _room_strip_hero(cell):
+    """(cell, stripped?) — a pasted copy is a new instance, so the hero
+    flag never rides along (the bulk-duplicate rule: heroes are unique)."""
+    if isinstance(cell, dict) and cell.get("hero"):
+        attrs = {k: v for k, v in cell.items() if k not in ("tid", "hero")}
+        return core.make_obj_cell(core.obj_tid(cell), attrs), True
+    return copy.deepcopy(cell), False
+
+
+def _room_build_clip(x0, y0, x1, y1):
+    """Clipboard from the live open world. Rect is normalized + in bounds
+    and the layers are sane (the caller checked)."""
+    w, h = x1 - x0 + 1, y1 - y0 + 1
+    tiles = [[world.data[y][x] for x in range(x0, x1 + 1)]
+             for y in range(y0, y1 + 1)]
+    objects, heroes = [], 0
+    for y in range(y0, y1 + 1):
+        row = []
+        for x in range(x0, x1 + 1):
+            cell, stripped = _room_strip_hero(world.object_layer[y][x])
+            heroes += 1 if stripped else 0
+            row.append(cell)
+        objects.append(row)
+    collision = [[world.collision_layer[y][x] for x in range(x0, x1 + 1)]
+                 for y in range(y0, y1 + 1)]
+    names = {}
+    for dy in range(h):
+        for dx in range(w):
+            if objects[dy][dx] is None:
+                continue
+            nm = object_names.get(_name_key(x0 + dx, y0 + dy))
+            if isinstance(nm, str) and nm.strip():
+                names[f"{dx},{dy}"] = nm.strip()[:40]
+    patrols, left = [], 0
+    for p in _patrols:
+        pm = p.get("map")
+        if pm and pm != _current_map:
+            continue  # another map's route — not this section's business
+        pts = p.get("points") or []
+        anchored = p.get("x") is not None and p.get("y") is not None
+        anchor = (p.get("x"), p.get("y")) if anchored else None
+        first = tuple(pts[0]) if pts else None
+        relevant = (anchor is not None and x0 <= anchor[0] <= x1
+                    and y0 <= anchor[1] <= y1) or (
+                    anchor is None and first is not None
+                    and x0 <= first[0] <= x1 and y0 <= first[1] <= y1)
+        if not relevant:
+            continue
+        # Mission/hazard routes belong to their mission, never to a room
+        # copy; a route that leaves the section can't travel whole.
+        whole = bool(pts) and all(
+            isinstance(pt, (list, tuple)) and len(pt) == 2
+            and x0 <= pt[0] <= x1 and y0 <= pt[1] <= y1 for pt in pts)
+        if p.get("mission_id") is not None or p.get("hazard") or not whole:
+            left += 1
+            continue
+        if anchored:
+            adx, ady = anchor[0] - x0, anchor[1] - y0
+            if core.obj_tid(objects[ady][adx]) != p.get("tile_id"):
+                left += 1  # his character isn't in the section
+                continue
+        patrols.append({
+            "tile_id": p.get("tile_id"),
+            "anchor": [anchor[0] - x0, anchor[1] - y0] if anchored else None,
+            "points": [[pt[0] - x0, pt[1] - y0] for pt in pts],
+            "pauses": copy.deepcopy(p.get("pauses")),
+        })
+    return {"w": w, "h": h, "source": _current_map, "tiles": tiles,
+            "objects": objects, "collision": collision, "names": names,
+            "patrols": patrols, "heroes_unflagged": heroes,
+            "patrols_left": left, "copied_at": int(time.time())}
+
+
+def _room_meta(clip):
+    if not clip:
+        return None
+    return {"w": clip["w"], "h": clip["h"], "source": clip["source"],
+            "cells": clip["w"] * clip["h"], "names": len(clip["names"]),
+            "patrols": len(clip["patrols"]),
+            "heroes_unflagged": clip.get("heroes_unflagged", 0),
+            "patrols_left": clip.get("patrols_left", 0),
+            "copied_at": clip.get("copied_at", 0),
+            "max_cells": _ROOM_MAX_CELLS}
+
+
+def _room_sanitize(clip):
+    """Validate a stored clipboard before it touches the map. Returns a
+    clean clip or None. Cell values are normalized (ground None->0,
+    objects rebuilt through make_obj_cell, collision to 0/1/2); anything
+    unusable becomes a per-cell skip marker, never a crash."""
+    try:
+        w, h = clip["w"], clip["h"]
+        if (isinstance(w, bool) or isinstance(h, bool)
+                or not isinstance(w, int) or not isinstance(h, int)
+                or not (1 <= w and 1 <= h and w * h <= _ROOM_MAX_CELLS)):
+            return None
+        out = {"w": w, "h": h, "source": str(clip.get("source") or "")[:80],
+               "tiles": [], "objects": [], "collision": [], "names": {},
+               "patrols": [], "heroes_unflagged": 0, "patrols_left": 0}
+        for key in ("tiles", "objects", "collision"):
+            grid = clip.get(key)
+            if (not isinstance(grid, list) or len(grid) != h
+                    or any(not isinstance(r, list) or len(r) != w
+                           for r in grid)):
+                return None
+        for dy in range(h):
+            trow, orow, crow = [], [], []
+            for dx in range(w):
+                tv = clip["tiles"][dy][dx]
+                if tv is None:
+                    trow.append(0)
+                elif isinstance(tv, int) and not isinstance(tv, bool):
+                    trow.append(tv)
+                else:
+                    trow.append(("bad", str(tv)[:24]))
+                ov = clip["objects"][dy][dx]
+                if ov is None:
+                    orow.append(None)
+                else:
+                    otid = core.obj_tid(ov)
+                    if otid is None or isinstance(otid, bool):
+                        orow.append(("bad", str(ov)[:24]))
+                    elif isinstance(ov, dict):
+                        attrs = {k: v for k, v in ov.items()
+                                 if k not in ("tid", "hero")}
+                        orow.append(core.make_obj_cell(otid, attrs))
+                    else:
+                        orow.append(otid)
+                cv = clip["collision"][dy][dx]
+                if isinstance(cv, bool):
+                    crow.append(1 if cv else 0)
+                elif isinstance(cv, int) and cv in (0, 1, 2):
+                    crow.append(cv)
+                elif cv is None:
+                    crow.append(0)
+                else:
+                    crow.append(("bad", str(cv)[:24]))
+            out["tiles"].append(trow)
+            out["objects"].append(orow)
+            out["collision"].append(crow)
+        raw_names = clip.get("names")
+        if isinstance(raw_names, dict):
+            for k, v in raw_names.items():
+                try:
+                    dx, dy = (int(s) for s in str(k).split(","))
+                except (TypeError, ValueError):
+                    continue
+                if (0 <= dx < w and 0 <= dy < h and isinstance(v, str)
+                        and v.strip()
+                        and out["objects"][dy][dx] is not None
+                        and not (isinstance(out["objects"][dy][dx], tuple))):
+                    out["names"][f"{dx},{dy}"] = v.strip()[:40]
+        raw_patrols = clip.get("patrols")
+        if isinstance(raw_patrols, list):
+            for p in raw_patrols[:200]:
+                if not isinstance(p, dict):
+                    continue
+                tid = p.get("tile_id")
+                if not isinstance(tid, int) or isinstance(tid, bool):
+                    continue
+                pts = p.get("points")
+                if not isinstance(pts, list) or not (2 <= len(pts) <= 64):
+                    continue
+                clean_pts, ok = [], True
+                for pt in pts:
+                    if (not isinstance(pt, (list, tuple)) or len(pt) != 2
+                            or not all(isinstance(c, int)
+                                       and not isinstance(c, bool)
+                                       for c in pt)
+                            or not (0 <= pt[0] < w and 0 <= pt[1] < h)):
+                        ok = False
+                        break
+                    clean_pts.append([pt[0], pt[1]])
+                if not ok:
+                    continue
+                anchor = p.get("anchor")
+                if anchor is not None:
+                    if (not isinstance(anchor, (list, tuple))
+                            or len(anchor) != 2
+                            or not all(isinstance(c, int)
+                                       and not isinstance(c, bool)
+                                       for c in anchor)
+                            or not (0 <= anchor[0] < w
+                                    and 0 <= anchor[1] < h)):
+                        continue
+                    anchor = [anchor[0], anchor[1]]
+                out["patrols"].append({
+                    "tile_id": tid, "anchor": anchor, "points": clean_pts,
+                    "pauses": _clean_pauses(p.get("pauses"), len(clean_pts))})
+        return out
+    except Exception:
+        return None
+
+
+def _room_preflight(clean):
+    """Unmatched ids vs the target vault's tiles: [{tid, layer, count}]
+    in first-seen order (the #18 bad_tile reporting shape)."""
+    counts = {}
+    order = []
+    def note(tid, layer):
+        key = (tid, layer)
+        if key not in counts:
+            counts[key] = 0
+            order.append(key)
+        counts[key] += 1
+    for dy in range(clean["h"]):
+        for dx in range(clean["w"]):
+            tv = clean["tiles"][dy][dx]
+            if isinstance(tv, tuple):
+                note(tv[1], "tiles")
+            elif tv:
+                try:
+                    if tv not in assets.tiles:
+                        note(tv, "tiles")
+                except TypeError:
+                    note(str(tv)[:24], "tiles")
+            ov = clean["objects"][dy][dx]
+            if isinstance(ov, tuple):
+                note(ov[1], "objects")
+            elif ov is not None:
+                otid = core.obj_tid(ov)
+                try:
+                    if otid not in assets.tiles:
+                        note(otid, "objects")
+                except TypeError:
+                    note(str(otid)[:24], "objects")
+            cv = clean["collision"][dy][dx]
+            if isinstance(cv, tuple):
+                note(cv[1], "collision")
+    return [{"tid": t, "layer": l, "count": counts[(t, l)]}
+            for (t, l) in order]
+
+
 # ---- v5.42: neighboring maps ------------------------------------------------
 # Each map may link neighbors on its N/S/E/W edges: walking off a linked
 # edge crosses into that map, arriving on the opposite edge at the same
@@ -5563,8 +6678,24 @@ def _map_sidecars(name):
 # keep loading and untouched maps never grow neighbor keys.
 EDGES = ("N", "S", "E", "W")
 # v5.42: map kinds — pockets/interiors group separately in the map list.
-MAP_KINDS = ("overworld", "pocket", "interior")
+# v6.5 (MMORPG stage 1): "mmorpg" — an open world where players are present
+# simultaneously with live positions (see _do_mmo_impl). The kind flows
+# through /api/maps, /api/maps/create and /api/maps/meta unchanged in shape:
+# every site validates against this tuple.
+MAP_KINDS = ("overworld", "pocket", "interior", "mmorpg")
 _neighbors = {}
+
+
+def _map_kind(name):
+    """This map's kind from its rules sidecar meta (same read /api/maps
+    does). Unknown or missing kind reads as "overworld" — old maps never
+    change meaning."""
+    try:
+        meta = (json.load(open(_rules_path(name))) or {}).get("meta") or {}
+    except (OSError, ValueError):
+        return "overworld"
+    kind = meta.get("kind") or "overworld"
+    return kind if kind in MAP_KINDS else "overworld"
 
 
 def _neighbors_path(name):
@@ -5646,6 +6777,68 @@ def _edge_cross(edge, tx, ty):
     lx, ly = _nearest_walkable(ax, ay)
     return True, {"file": target, "x": lx, "y": ly,
                   "width": meta["width"], "height": meta["height"]}
+
+
+# ---- v6.5: the growing map -------------------------------------------------
+# Godot Stage 5, ported: the world has no fixed extent — walking toward an
+# edge grows new ground in that direction, generated deterministically from
+# the map's own seed + biome (the same pure function the eraser uses to
+# restore the seed's ground), so the same cell always grows the same tile.
+# The web game's maps are dense 0-anchored grids, so growth is append-only
+# (east/south): WorldMap.resize already preserves the overlap region
+# exactly, and no coordinate ever changes meaning. West/north growth needs
+# a full coordinate remap (NPCs, patrols, missions, items, portals, names,
+# traits, slots, birth log, live MMO positions, undo snapshots) and is a
+# later step — those edges stay blocked, as before.
+
+def _growable():
+    """Does the live map grow as the hero explores? Open kinds only
+    (overworld + mmorpg — pockets and interiors are bounded rooms), with
+    a per-map opt-out in the rules meta ("grow": false)."""
+    if _map_kind(_current_map) not in GROW_KINDS:
+        return False
+    return (map_meta or {}).get("grow") is not False
+
+
+def _grow_map(edge):
+    """Grow the live map one chunk east or south. New ground is the map
+    seed's own terrain (or the most common ground when the map has no
+    seed — the eraser's fallback). Saved immediately, so grown ground
+    survives a restart; one undo step, like resize. Returns
+    {"edge", "width", "height"} or None when nothing grew."""
+    if edge == "E":
+        if world.width >= GROW_MAX:
+            return None
+        new_w, new_h = min(GROW_MAX, world.width + GROW_CHUNK), world.height
+        x0, y0 = world.width, 0
+    elif edge == "S":
+        if world.height >= GROW_MAX:
+            return None
+        new_w, new_h = world.width, min(GROW_MAX, world.height + GROW_CHUNK)
+        x0, y0 = 0, world.height
+    else:  # v6.5: W/N need a coordinate remap — not this step
+        return None
+    strip_w, strip_h = new_w - x0, new_h - y0
+    strip = core.natural_strip(assets.tiles, map_meta.get("biome"),
+                               map_meta.get("seed"), x0, y0,
+                               strip_w, strip_h,
+                               noise_over=_preset_noise_over())
+    if strip is None:
+        base = _common_ground()
+        strip = [[base] * strip_w for _ in range(strip_h)]
+
+    def _do():
+        world.resize(new_w, new_h)
+        for yy in range(strip_h):
+            world.data[y0 + yy][x0:x0 + strip_w] = strip[yy]
+        _fit_traits()  # v4.0: keep the nature grid matched to the map
+        _save_traits(_current_map)
+        _clear_natural_cache()  # v5.42.1: dims changed
+        _mark_dirty()
+    _undoable("grow " + ("east" if edge == "E" else "south"), _do, full=True)
+    _save_now(_current_map)
+    _log_event(f"grew {_current_map} {edge} to {new_w}x{new_h}")
+    return {"edge": edge, "width": new_w, "height": new_h}
 
 def _slots_path():
     base = _current_map or DEFAULT_SAVE
@@ -5808,7 +7001,17 @@ def _restore_small(s):
     _game_seq = copy.deepcopy(s["game_seq"])
     world_profile["meters"] = copy.deepcopy(s["world"]["meters"])
     world_profile["weather"] = s["world"]["weather"]
-    map_meta = copy.deepcopy(s["meta"])
+    # v6.5: undo restores only the SEED side of meta (biome/seed/preset —
+    # that's why meta rides undo at all: undoing a generate restores the
+    # old ground). The descriptive side (kind, description, author,
+    # created, modified, grow) is live state, never an undo target — an
+    # undo must never turn an mmorpg map back into an overworld.
+    _meta = copy.deepcopy(s["meta"])
+    for _k in ("biome", "seed", "preset"):
+        if _k in _meta:
+            map_meta[_k] = _meta[_k]
+        else:
+            map_meta.pop(_k, None)
     _save_patrols()
     _save_traits(_current_map)
     _save_names(_current_map)  # v5.1
@@ -6250,10 +7453,16 @@ def _load_rules(name):
     if isinstance(wblk.get("weather"), str) and wblk["weather"] in WEATHERS:
         world_profile["weather"] = wblk["weather"]  # v4.1
     mblk = saved.get("meta") or {}  # v5.0: map seed for the eraser
-    if isinstance(mblk.get("biome"), str):
-        map_meta["biome"] = mblk["biome"]
-    if isinstance(mblk.get("seed"), int):
-        map_meta["seed"] = mblk["seed"]
+    # v6.5: the whole meta block rides through — kind, description,
+    # author, created, grow. Before, only biome/seed survived a load,
+    # so the next save silently turned an mmorpg map back into an
+    # overworld and wiped its description (proven live 2026-11-15).
+    if isinstance(mblk, dict):
+        map_meta.update(mblk)
+    if not isinstance(map_meta.get("biome"), str):
+        map_meta["biome"] = None
+    if not isinstance(map_meta.get("seed"), int):
+        map_meta["seed"] = None
     _load_game_rules(game)
 
 
@@ -6590,6 +7799,9 @@ _SUGGEST_MAX_CELLS = 400
 _ANIM_SUGGEST_PRESETS = {
     "alive": "Still Alive", "bounce": "Bounce", "float": "Float",
     "pulse": "Pulse", "shake": "Shake", "magic": "Magic Aura",
+    "flight": "Flight", "glide": "Glide", "leap": "Leap",
+    "dash": "Battle Dash", "victory": "Victory", "swim": "Swim",
+    "run": "Run",
 }
 
 
@@ -7107,18 +8319,49 @@ def _find_path(sx, sy, tx, ty, ghost=False):
 
 
 # ---- autosave state ----------------------------------------------------------
-_save_state = {"dirty": False, "last": None}
+_save_state = {"dirty": False, "last": None, "dirty_changes": 0}
 
 
 def _mark_dirty():
     _save_state["dirty"] = True
+    _save_state["dirty_changes"] = _save_state.get("dirty_changes", 0) + 1
     _bump_grid_rev()  # v5.42.1: every mutation funnels through here
 
 
-def _save_now(name=DEFAULT_SAVE):
+def _autosave_name(name):
+    """v6.5: the per-map autosave file — autosave_<map>.json, same vault
+    dir as the map itself. One dedicated autosave JSON per map."""
+    return "autosave_" + os.path.basename(name or DEFAULT_SAVE)
+
+
+def _prefer_autosave(name):
+    """v6.5: the autosave name when its file exists and is newer than the
+    main save (or the main save is gone — the autosave is all we have).
+    None otherwise, so loads keep the manual save."""
+    auto_name = _autosave_name(name)
+    auto = _vpath(auto_name)
+    if not os.path.isfile(auto):
+        return None
+    main = _vpath(name)
+    if not os.path.isfile(main):
+        return auto_name
+    try:
+        if os.path.getmtime(auto) > os.path.getmtime(main):
+            return auto_name
+    except OSError:
+        return None
+    return None
+
+
+def _save_now(name=None):
+    # v6.5: no name = autosave the open map to its own per-map file.
+    # Manual saves always pass the map's name explicitly.
+    if name is None:
+        name = _autosave_name(_current_map)
     p = _vpath(name)
     if world.save(p, schema=SCHEMA_VERSION):  # v5.16: stamp the data schema
         _save_state["dirty"] = False
+        _save_state["dirty_changes"] = 0  # v6.4.15 (#5): a save — manual or autosave — clears the count
         _save_state["last"] = time.strftime("%H:%M:%S")
         _save_rules(name)  # v3.7: rules ride alongside the map
         _save_portals(name)  # v5.29: portal links ride alongside the map
@@ -7134,11 +8377,38 @@ def _save_now(name=DEFAULT_SAVE):
 
 
 def _export_map_doc(name):
-    """Load a saved map file for export. Dict or None."""
+    """Load a saved map file for export. Dict or None.
+
+    v6.4.22 (#17): the layer shapes are proven here, so a damaged
+    file answers None (a plain refusal at every export endpoint)
+    instead of raising halfway through a bundle build."""
     try:
         m = json.load(open(_vpath(name)))
-        return {"name": name, "w": int(m["width"]), "h": int(m["height"]),
-                "tiles": m["tiles"], "objects": m.get("objects"),
+        if not isinstance(m, dict):
+            return None
+        w, h = m["width"], m["height"]
+        if isinstance(w, bool) or isinstance(h, bool):
+            return None
+        w, h = int(w), int(h)
+        if not (1 <= w <= GROW_MAX and 1 <= h <= GROW_MAX):
+            return None
+        tiles = m["tiles"]
+        if not isinstance(tiles, list) or len(tiles) != h:
+            return None
+        for row in tiles:
+            if not isinstance(row, list) or len(row) != w:
+                return None
+        for key in ("objects", "collision"):
+            grid = m.get(key)
+            if grid is None:
+                continue
+            if not isinstance(grid, list) or len(grid) != h:
+                return None
+            for row in grid:
+                if not isinstance(row, list) or len(row) != w:
+                    return None
+        return {"name": name, "w": w, "h": h,
+                "tiles": tiles, "objects": m.get("objects"),
                 "collision": m.get("collision")}
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -7166,7 +8436,16 @@ def _export_preflight(name, target):
         blockers.append({"message": "Choose a world before exporting it."})
         return {"ok": False, "map": name, "blockers": blockers,
                 "warnings": warnings, "sources": []}
-    if _save_state.get("dirty"):
+    if _bad_map_name(name) or _is_variant_file(name) or name in _NON_MAPS:
+        blockers.append({"message": "That file is not a world that can be exported."})
+        return {"ok": False, "map": name, "blockers": blockers,
+                "warnings": warnings, "sources": []}
+    # v6.4.22 (#17): exporting a world that is not open reads its
+    # saved file only. The open world's unsaved edits say nothing
+    # about that file, so the dirty check applies only when the
+    # export target IS the open world.
+    is_open = (name == _current_map)
+    if is_open and _save_state.get("dirty"):
         blockers.append({"message": "Save the latest edits before exporting."})
     doc = _export_map_doc(name)
     if not doc:
@@ -7175,18 +8454,22 @@ def _export_preflight(name, target):
                 "warnings": warnings, "sources": []}
     if target == "png" and not core.PIL_AVAILABLE:
         blockers.append({"message": "PNG export needs Pillow image support, which is unavailable in this install."})
-    if doc["w"] != world.width or doc["h"] != world.height:
+    # v6.4.22 (#17): size/tile comparisons against the live world
+    # only mean something for the open world. A non-open world is
+    # checked against its own saved file (shape proven by
+    # _export_map_doc, tile art checked below).
+    if is_open and (doc["w"] != world.width or doc["h"] != world.height):
         blockers.append({"message": "Saved map dimensions do not match the open world. Save again, then retry."})
-    if name != _current_map and (
+    if is_open and (
             doc.get("tiles") != world.data
             or (doc.get("objects") is not None
                 and doc.get("objects") != world.object_layer)
             or (doc.get("collision") is not None
                 and doc.get("collision") != world.collision_layer)):
-        blockers.append({"message": "The selected export file is not the open world's saved state. Open it and retry."})
+        blockers.append({"message": "The saved file does not match the open world yet. Save again, then retry."})
 
     try:
-        for issue in _validate_map():
+        for issue in (_validate_map() if is_open else []):
             item = {"message": str(issue.get("msg", "Map validation reported an issue."))}
             if issue.get("kind") in ("bad_layers", "bad_tile"):
                 blockers.append(item)
@@ -7526,6 +8809,7 @@ def _restore_backup(name):
             # the live map itself — reload everything like /api/load
             history.undo_stack.clear()
             history.redo_stack.clear()
+            _save_state["dirty_changes"] = 0  # v6.4.15 (#5): restored map, fresh count
             world.load(p)
             _load_rules(name)
             _load_traits(name)
@@ -7559,9 +8843,9 @@ def _autosave_loop():
         if PUBLIC_MODE:
             with _vault_lock:
                 if _save_state["dirty"] and _save_now():
-                    print(f"[hud] autosaved {_current_map} at {_save_state['last']}")
+                    print(f"[hud] autosaved {_autosave_name(_current_map)} at {_save_state['last']}")
         elif _save_state["dirty"] and _save_now():
-            print(f"[hud] autosaved {DEFAULT_SAVE} at {_save_state['last']}")
+            print(f"[hud] autosaved {_autosave_name(_current_map)} at {_save_state['last']}")
 
 
 def _grid(layer):
@@ -8245,6 +9529,10 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/auth/") or path in ("/api/health",
                                                 "/manifest.webmanifest",
                                                 "/service-worker.js"):
+            # Command Center Stage 2: an authed /api/auth/* request
+            # (e.g. /api/auth/me) is still a sighting.
+            if user:
+                _presence_touch(user)
             return True
         if not user and not key_ok:
             self._send_json({"ok": False, "error": "login required"}, 401)
@@ -8265,6 +9553,7 @@ class Handler(BaseHTTPRequestHandler):
         history = _user_history(eff_user, _active_vault)
         if user:
             self._issue_session(user)  # sliding 30-day refresh
+            _presence_touch(user)  # Command Center Stage 2
         return True
 
     # -- v5.28: Melody ----------------------------------------------------
@@ -8987,7 +10276,7 @@ class Handler(BaseHTTPRequestHandler):
             if reply is None:
                 return self._send_json(
                     {"ok": False, "error": "brain unavailable"}, 503)
-            _log_event(f"melody_prime think by {user}: {prompt[:60]}")
+            _log_event(f"melody think by {user}: {prompt[:60]}")
             return self._send_json({"ok": True, "reply": reply})
         return self._send_json({"ok": False, "error": "not found"}, 404)
 
@@ -9033,11 +10322,24 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     # -- helpers -----------------------------------------------------------
+    def _token_cors_headers(self):
+        """True when this request is a front-door token-endpoint call from
+        the exact front-door origin. CORS headers are the browser's view
+        only — the Origin check itself is enforced server-side in
+        _do_POST_impl."""
+        path = urlparse(self.path).path
+        if path not in ("/api/auth/token/issue", "/api/auth/token/issue-2fa"):
+            return False
+        return (self.headers.get("Origin") or "").strip() == FRONTDOOR_ORIGIN
+
     def _send_json(self, obj, status=200):
         body = json.dumps(obj).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if self._token_cors_headers():
+            self.send_header("Access-Control-Allow-Origin", FRONTDOOR_ORIGIN)
+            self.send_header("Vary", "Origin")
         for c in self._outgoing_cookies:  # v5.27: login / sliding refresh / logout; v5.56: may also carry the device cookie
             self.send_header("Set-Cookie", c)
         self._outgoing_cookies = []
@@ -9142,6 +10444,357 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError(f"{what}: dimensions too large ({w}x{h})")
         return img.convert("RGBA")
 
+    # -- v6.5 (MMORPG stage 1): live presence + positions -------------------
+    # Lock-free endpoints (Melody precedent): presence state never touches
+    # vault globals, so these dispatch before _vault_lock in do_GET/do_POST.
+    # Auth is still checked here; the room vault comes from the session,
+    # never from the request.
+    def _mmo_user(self):
+        """Authenticated MMO identity, or None. Local mode: "local"."""
+        if not PUBLIC_MODE:
+            return "local"
+        user = self._session_user()
+        if user:
+            return user
+        if self._write_key_ok():
+            return _owner_username()  # write key = owner's master bypass
+        return None
+
+    def _mmo_vault(self, username):
+        """Room vault for this identity: the Commons vault when the user
+        plays in the Commons, else the user's own vault (a solo room)."""
+        if not PUBLIC_MODE or not username:
+            return "local"
+        return _vault_id_for(username) or username
+
+    def _do_mmo_impl(self, path, is_post):
+        user = self._mmo_user()
+        if user is None:
+            return self._send_json({"ok": False, "error": "login required"},
+                                   401)
+        vault_id = self._mmo_vault(user)
+        if path == "/api/mmo/players" and not is_post:
+            q = parse_qs(urlparse(self.path).query)
+            map_file = _safe_name((q.get("file") or [""])[0])
+            if not map_file:
+                return self._send_json({"ok": False, "error": "file required"},
+                                       400)
+            _presence_touch(user)
+            return self._send_json({"ok": True, "file": map_file,
+                                    "players": _mmo_snapshot(vault_id, map_file,
+                                                             exclude=user)})
+        if path in ("/api/mmo/position", "/api/mmo/leave") and is_post:
+            if not self._is_json_request():
+                return self._send_json({"ok": False, "error": "Content-Type must be application/json"}, 415)
+            if not self._same_origin_ok():
+                return self._send_json({"ok": False, "error": "origin/host check failed"}, 403)
+            body = self._read_json(max_bytes=4096)
+            if body is None or not isinstance(body, dict):
+                return self._send_json({"ok": False, "error": "bad JSON"}, 400)
+            map_file = _safe_name(body.get("file"))
+            if not map_file:
+                return self._send_json({"ok": False, "error": "file required"},
+                                       400)
+            if path == "/api/mmo/leave":
+                with _mmo_lock:
+                    room = _mmo_rooms.get((vault_id, map_file))
+                    if room:
+                        room.pop(user, None)
+                return self._send_json({"ok": True, "players": []})
+            # /api/mmo/position — record + return the other live players in
+            # the same round trip, so one request per tick does both ways.
+            try:
+                x = int(body.get("x"))
+                y = int(body.get("y"))
+            except (TypeError, ValueError):
+                return self._send_json({"ok": False, "error": "x/y ints required"}, 400)
+            # v6.5: grown maps run past MAP_MAX — presence must follow
+            if not (0 <= x < GROW_MAX and 0 <= y < GROW_MAX):
+                return self._send_json({"ok": False, "error": "x/y out of range"}, 400)
+            hero_tile = body.get("hero_tile")
+            if hero_tile is not None and not isinstance(hero_tile, int):
+                hero_tile = None
+            facing = body.get("facing") or "down"
+            if facing not in _MMO_FACINGS:
+                facing = "down"
+            now = time.time()
+            with _mmo_lock:
+                room = _mmo_rooms.setdefault((vault_id, map_file), {})
+                _mmo_prune(room, now)
+                room[user] = {"x": x, "y": y, "hero_tile": hero_tile,
+                              "facing": facing, "seen": now}
+            _presence_touch(user)
+            return self._send_json({"ok": True, "file": map_file,
+                                    "players": _mmo_snapshot(vault_id, map_file,
+                                                             exclude=user),
+                                    "you": {"user": user, "x": x, "y": y,
+                                            "hero_tile": hero_tile,
+                                            "facing": facing}})
+        return self._send_json({"ok": False, "error": "not found"}, 404)
+
+    # -- v6.5: friend codes + map sharing -----------------------------------
+    # Runs UNDER _vault_lock (normal dispatch) — the copy path writes vault
+    # files and the join path flips users.json, so it serializes with every
+    # other vault request. Session-only: friendship is account-to-account,
+    # so the write key (a master bypass, not an account) can't friend.
+    def _friends_user(self):
+        """Authenticated friends identity, or None. Local mode: None —
+        friends need accounts."""
+        if not PUBLIC_MODE:
+            return None
+        return self._session_user()
+
+    def _do_friends_impl(self, path, body, is_post):
+        me = self._friends_user()
+        if me is None:
+            if not PUBLIC_MODE:
+                return self._send_json({"ok": False, "error": "friends need accounts — this server runs single-player"}, 501)
+            return self._send_json({"ok": False, "error": "login required"}, 401)
+        if path == "/api/friends" and not is_post:
+            store = _friends_load()
+            fl = store.get("friends") or {}
+            mine = sorted(fl.get(me) or [])
+            # Code VALUES never come back — metadata + revoke id only.
+            # The id is the stored hash: knowing it can't redeem anything
+            # (redeem needs the 8-char code value, never the hash).
+            codes = [{"id": k, "kind": v.get("kind"), "file": v.get("file"),
+                      "created": v.get("created"), "expires": v.get("expires"),
+                      "used_by": v.get("used_by")}
+                     for k, v in (store.get("codes") or {}).items()
+                     if isinstance(v, dict) and v.get("from") == me
+                     and not v.get("revoked")]
+            shares = store.get("shares") or []
+            out = [s for s in shares if s.get("from") == me]
+            inc = [s for s in shares if s.get("to") == me]
+            return self._send_json({"ok": True, "friends": mine, "codes": codes,
+                                    "shares_out": out, "shares_in": inc})
+        if not is_post:
+            return self._send_json({"ok": False, "error": "not found"}, 404)
+        if not isinstance(body, dict):
+            return self._send_json({"ok": False, "error": "bad JSON"}, 400)
+
+        if path == "/api/friends/code":
+            kind = body.get("kind") or "friend"
+            if kind not in ("friend", "map", "link"):
+                return self._send_json({"ok": False, "error": 'kind must be "friend", "map", or "link"'}, 400)
+            store = _friends_load()
+            live = [v for v in (store.get("codes") or {}).values()
+                    if isinstance(v, dict) and v.get("from") == me
+                    and not v.get("used_by") and not v.get("revoked")]
+            if len(live) >= _FRIENDS_MAX_CODES:
+                return self._send_json({"ok": False, "error": "too many live codes — revoke an old one first"}, 400)
+            rec = {"from": me, "kind": kind, "file": None, "vault": None,
+                   "created": int(time.time()),
+                   "expires": int(time.time()) + _FRIEND_CODE_TTL,
+                   "used_by": None, "revoked": False}
+            if kind in ("map", "link"):
+                # v6.4.18 (#16): a link code carries a map exactly like a
+                # map code; only the redeem differs (copy only — no
+                # friendship, no Commons flip). Same validation.
+                file = _safe_name(body.get("file"))
+                if not file or not file.endswith(".json"):
+                    return self._send_json({"ok": False, "error": "file required — pick a .json map"}, 400)
+                if ".variant-" in file:
+                    return self._send_json({"ok": False, "error": "share the map itself, not a variant"}, 400)
+                vault_id = _vault_id_for(me)
+                if not os.path.isfile(os.path.join(_vault_dir_for(vault_id), file)):
+                    return self._send_json({"ok": False, "error": "map not found in your current world"}, 404)
+                rec["file"] = file
+                rec["vault"] = vault_id
+            code = None
+            for _ in range(5):  # hash collision: regenerate, don't overwrite
+                cand = _friend_code_new()
+                key = _friend_code_hash(_friend_code_norm(cand))
+                if key not in (store.get("codes") or {}):
+                    code, code_id = cand, key
+                    break
+            if code is None:
+                return self._send_json({"ok": False, "error": "couldn't mint a code — try again"}, 500)
+            store.setdefault("codes", {})[code_id] = rec
+            _friends_save(store)
+            # The code VALUE is never logged — only the kind and the map.
+            _log_event(f"friend code issued by {me} ({kind}"
+                       + (f" {rec['file']}" if kind in ("map", "link") else "") + ")")
+            return self._send_json({"ok": True, "code": code, "id": code_id,
+                                    "kind": kind, "file": rec["file"],
+                                    "expires": rec["expires"]})
+
+        if path == "/api/friends/link-preview":
+            # v6.4.18 (#16): what a share link would deliver, before the
+            # player says yes. Session-only (this impl), POST bucket
+            # bounds guessing. Only a LIVE link code answers, and only
+            # with {from, file, kind} — invalid/used/revoked/expired/
+            # malformed/not-a-link all get the one-message error, so
+            # the preview is no oracle. The code value is never logged.
+            normed = _friend_code_norm(body.get("code"))
+            store = _friends_load() if normed else None
+            rec = (store.get("codes") or {}).get(_friend_code_hash(normed)) if normed else None
+            if (not isinstance(rec, dict) or rec.get("used_by") or rec.get("revoked")
+                    or rec.get("kind") != "link"
+                    or not isinstance(_load_users().get(rec.get("from")), dict)):
+                return self._send_json({"ok": False, "error": "code invalid or expired"}, 400)
+            src_file = _safe_name(rec.get("file"))
+            vault_id = rec.get("vault")
+            if (not src_file or not src_file.endswith(".json")
+                    or (vault_id != _COMMONS_VAULT
+                        and vault_id != rec.get("from"))):
+                return self._send_json({"ok": False, "error": "code invalid or expired"}, 400)
+            return self._send_json({"ok": True, "from": rec.get("from"),
+                                    "file": src_file, "kind": "link"})
+
+        if path == "/api/friends/redeem":
+            normed = _friend_code_norm(body.get("code"))
+            if not normed:
+                return self._send_json({"ok": False, "error": "that code doesn't look right — 8 letters and numbers, like XXXX-XXXX"}, 400)
+            store = _friends_load()
+            rec = (store.get("codes") or {}).get(_friend_code_hash(normed))
+            # One message for unknown/used/revoked/expired: no oracle for
+            # guessing which codes exist (the POST bucket bounds guessing).
+            if not isinstance(rec, dict) or rec.get("used_by") or rec.get("revoked"):
+                return self._send_json({"ok": False, "error": "code invalid or expired"}, 400)
+            frm = rec.get("from")
+            if frm == me:
+                return self._send_json({"ok": False, "error": "that's your own code — give it to a friend"}, 400)
+            if not isinstance(_load_users().get(frm), dict):
+                return self._send_json({"ok": False, "error": "code invalid or expired"}, 400)
+            kind = rec.get("kind")
+            if kind in ("map", "link"):
+                # Validate the stored record like untrusted input — the
+                # store is server-written, but a hand-edited file must
+                # never steer a path outside the vaults.
+                vault_id = rec.get("vault")
+                src_file = _safe_name(rec.get("file"))
+                # A minted record names the issuer's own vault (or the
+                # Commons) — anything else is a hand-edited store
+                # steering a copy out of a third vault. Refuse.
+                if vault_id != _COMMONS_VAULT and vault_id != frm:
+                    return self._send_json({"ok": False, "error": "code invalid or expired"}, 400)
+                if not src_file or not src_file.endswith(".json"):
+                    return self._send_json({"ok": False, "error": "code invalid or expired"}, 400)
+                src_path = os.path.join(_vault_dir_for(vault_id), src_file)
+                if not os.path.isfile(src_path):
+                    return self._send_json({"ok": False, "error": "that map is gone — ask your friend for a fresh code"}, 410)
+                # Deliver FIRST, consume LAST: if delivery fails the code
+                # stays live and the friend can retry with a fresh one.
+                # v6.4.18 (#16): only a MAP code joins the Commons. A
+                # LINK code always delivers a private copy — opening a
+                # link must never flip the opener's world.
+                if vault_id == _COMMONS_VAULT and kind == "map":
+                    # JOIN: the shared world — my world flips to the
+                    # Commons and the map opens there. (Only a redeem the
+                    # friend performs themselves ever flips their world.)
+                    users = _load_users()
+                    users[me]["world"] = "commons"
+                    _save_users(users)
+                    _friends_add(store, me, frm)
+                    rec["used_by"] = me
+                    store.setdefault("shares", []).append(
+                        {"from": frm, "to": me, "kind": "join",
+                         "file": src_file, "src_file": src_file,
+                         "src_vault": vault_id, "at": int(time.time())})
+                    _friends_save(store)
+                    _log_event(f"{me} joined {frm}'s Commons map {src_file} via friend code")
+                    return self._send_json({"ok": True, "friend": frm, "kind": "join",
+                                            "world": "commons", "file": src_file})
+                ok, new_file = _friends_copy_map(vault_id, src_file, me, frm)
+                if not ok:
+                    return self._send_json({"ok": False, "error": new_file}, 500)
+                # v6.4.18 (#16): a link delivers the world only — no
+                # forced friendship. Map codes keep theirs.
+                if kind == "map":
+                    _friends_add(store, me, frm)
+                rec["used_by"] = me
+                store.setdefault("shares", []).append(
+                    {"from": frm, "to": me, "kind": "copy", "file": new_file,
+                     "src_file": src_file, "src_vault": vault_id,
+                     "via": "link" if kind == "link" else "code",
+                     "at": int(time.time())})
+                _friends_save(store)
+                _log_event(f"{me} received {src_file} from {frm} via "
+                           + ("share link" if kind == "link" else "friend code")
+                           + f" (as {new_file})")
+                return self._send_json({"ok": True, "friend": frm,
+                                        "kind": "link-copy" if kind == "link" else "copy",
+                                        "file": new_file, "src": src_file})
+            if kind != "friend":
+                return self._send_json({"ok": False, "error": "code invalid or expired"}, 400)
+            # Plain friend code — the friendship is the whole delivery.
+            already = _friends_are_friends(store, me, frm)
+            _friends_add(store, me, frm)
+            rec["used_by"] = me
+            _friends_save(store)
+            _log_event(f"{me} and {frm} are friends now (friend code)")
+            return self._send_json({"ok": True, "friend": frm, "kind": "friend",
+                                    "already": already})
+
+        if path == "/api/friends/revoke":
+            cid = str(body.get("id") or "")
+            store = _friends_load()
+            rec = (store.get("codes") or {}).get(cid)
+            if not isinstance(rec, dict) or rec.get("from") != me:
+                return self._send_json({"ok": False, "error": "code not found"}, 404)
+            if rec.get("used_by"):
+                return self._send_json({"ok": False, "error": "that code was already used"}, 400)
+            rec["revoked"] = True
+            _friends_save(store)
+            return self._send_json({"ok": True})
+
+        if path == "/api/friends/unfriend":
+            other = str(body.get("friend") or "").strip().lower()
+            if not _valid_username(other):
+                return self._send_json({"ok": False, "error": "no such friend"}, 400)
+            store = _friends_load()
+            if not _friends_are_friends(store, me, other):
+                return self._send_json({"ok": False, "error": "not friends"}, 400)
+            _friends_remove(store, me, other)
+            _friends_save(store)
+            # Delivered copies stay — they're the recipient's own files
+            # now; unfriend only ends the relationship (and future shares).
+            _log_event(f"{me} unfriended {other}")
+            return self._send_json({"ok": True})
+
+        if path == "/api/friends/share":
+            other = str(body.get("friend") or "").strip().lower()
+            file = _safe_name(body.get("file"))
+            if not _valid_username(other):
+                return self._send_json({"ok": False, "error": "no such friend"}, 400)
+            if other == me:
+                return self._send_json({"ok": False, "error": "that's you — the map is already yours"}, 400)
+            store = _friends_load()
+            if not _friends_are_friends(store, me, other):
+                return self._send_json({"ok": False, "error": "not friends yet — send them a friend code first"}, 403)
+            if not file or not file.endswith(".json"):
+                return self._send_json({"ok": False, "error": "file required — pick a .json map"}, 400)
+            vault_id = _vault_id_for(me)
+            src_path = os.path.join(_vault_dir_for(vault_id), file)
+            if not os.path.isfile(src_path):
+                return self._send_json({"ok": False, "error": "map not found in your current world"}, 404)
+            if not isinstance(_load_users().get(other), dict):
+                return self._send_json({"ok": False, "error": "that friend's account is gone"}, 400)
+            if vault_id == _COMMONS_VAULT:
+                # JOIN pointer: the friend opens it when they choose — no
+                # silent world flip (only a code redeem they perform does).
+                store.setdefault("shares", []).append(
+                    {"from": me, "to": other, "kind": "join", "file": file,
+                     "src_file": file, "src_vault": vault_id,
+                     "at": int(time.time())})
+                _friends_save(store)
+                _log_event(f"{me} shared Commons map {file} with {other} (join)")
+                return self._send_json({"ok": True, "kind": "join",
+                                        "world": "commons", "file": file})
+            ok, new_file = _friends_copy_map(vault_id, file, other, me)
+            if not ok:
+                return self._send_json({"ok": False, "error": new_file}, 500)
+            store.setdefault("shares", []).append(
+                {"from": me, "to": other, "kind": "copy", "file": new_file,
+                 "src_file": file, "src_vault": vault_id,
+                 "at": int(time.time())})
+            _friends_save(store)
+            _log_event(f"{me} shared {file} with {other} (as {new_file})")
+            return self._send_json({"ok": True, "kind": "copy", "file": new_file})
+
+        return self._send_json({"ok": False, "error": "not found"}, 404)
+
     # -- GET ---------------------------------------------------------------
     def do_GET(self):
         if not _rate_ok("GET", self._client_ip()):
@@ -9154,6 +10807,11 @@ class Handler(BaseHTTPRequestHandler):
         # (Repair Law 17). Auth is still checked inside the handler.
         if path.startswith("/api/melody/"):
             return self._do_melody_impl(path, is_post=False)
+        # v6.5 (MMORPG stage 1): presence/position sync skips the vault lock
+        # — in-memory only, no vault globals (same precedent as Melody).
+        # Auth is checked inside the handler.
+        if path.startswith("/api/mmo/"):
+            return self._do_mmo_impl(path, is_post=False)
         # v5.61: her true-form art is static game art (like the app icon),
         # not vault data — serve it without the public-mode auth gate so the
         # page can paint her portrait + sprite before and after login.
@@ -9176,6 +10834,23 @@ class Handler(BaseHTTPRequestHandler):
             if not self._session_user() and not self._write_key_ok():
                 return self._send_json({"ok": False, "error": "login required"}, 401)
             return self._thumb_impl(path)
+        # Auth break-test: /api/auth/* never touches game globals —
+        # _auth_activate says so itself ("manage their own gates") and
+        # the handlers use only users.json + their own fine-grained
+        # locks. Holding the vault lock through a slow auth request
+        # (a hung login, a slow SMTP send) froze the whole game's API
+        # behind it — proven: /api/auth/me waited 28s behind a sleeping
+        # login. Auth requests serialize on their own lock instead
+        # (same users.json safety as before), and the game never waits
+        # on them. Melody/MMO precedent, Repair Law 17.
+        if PUBLIC_MODE and path.startswith("/api/auth/"):
+            _auth_lock.acquire()
+            try:
+                if not self._auth_activate(path):
+                    return
+                return self._do_GET_impl(path)
+            finally:
+                _auth_lock.release()
         # v5.27: public mode serializes /api/* on the vault lock — one
         # request's globals can never bleed into another's.
         if PUBLIC_MODE and path.startswith("/api/"):
@@ -9289,6 +10964,52 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _serve_command_center(self):
+        """Command Center Stage 2: owner-only page, same serving pattern
+        as _serve_editor (cache/stamp/gzip/ETag via _get_command_payload).
+
+        Route gate (server-side): owner session -> serve the page;
+        logged-in non-owner -> 404 (not 403 — don't confirm the route
+        exists); not logged in -> serve the page, which boots to the
+        login overlay. All data APIs enforce owner anyway, so an
+        unauthenticated visitor sees a login form and nothing else.
+        """
+        user = self._session_user()
+        if user and not self._is_owner_session():
+            return self._send_json({"ok": False, "error": "not found"}, 404)
+        payload = _get_command_payload()
+        if payload is None:
+            self.send_response(500)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(b"command-center.html not found next to crumbs_hud.py")
+            return
+
+        use_gzip = _accepts_gzip(self.headers.get("Accept-Encoding", ""))
+        body = payload["gzipped"] if use_gzip else payload["body"]
+        # Validators describe the actual representation, so gzip and identity
+        # responses cannot incorrectly validate against each other.
+        etag = payload["etag_gzip"] if use_gzip else payload["etag_identity"]
+        cache_control = "private, no-cache, must-revalidate"
+        if _etag_matches(self.headers.get("If-None-Match", ""), etag):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("Vary", "Accept-Encoding")
+            self.end_headers()
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _do_GET_impl(self, path):
         if path == "/":
             return self._serve_editor(TESTER_SHELL)
@@ -9296,6 +11017,10 @@ class Handler(BaseHTTPRequestHandler):
             # v5.61: direct route to the existing HUD for regression
             # testing. Not a URL secret — normal auth still gates everything.
             return self._serve_editor(False)
+        elif path == "/command":
+            # Command Center Stage 2: owner-only page; the gate lives
+            # in _serve_command_center (non-owner -> 404).
+            return self._serve_command_center()
         elif path == "/manifest.webmanifest":
             try:
                 with open(os.path.join(SCRIPT_DIR, "manifest.webmanifest"), "rb") as f:
@@ -9358,6 +11083,10 @@ class Handler(BaseHTTPRequestHandler):
                                  "world": rec.get("world", "private"),
                                  "email": rec.get("email", ""),
                                  "totp_enabled": bool(rec.get("totp_enabled"))})
+        elif path == "/api/friends":
+            # v6.5: friends list + my live codes (metadata only) +
+            # shares in/out. Session-only; see _do_friends_impl.
+            return self._do_friends_impl(path, None, is_post=False)
         elif path == "/api/feedback/inbox":
             if not self._is_owner_session():
                 return self._send_json({"ok": False, "error": "owner only"}, 403)
@@ -9424,6 +11153,37 @@ class Handler(BaseHTTPRequestHandler):
                  "this_device": bool(mine) and hmac.compare_digest(
                      str(d.get("token_hash", "")), mine)}
                 for d in _owner_devices(users) if isinstance(d, dict)]})
+        elif path == "/api/auth/presence":
+            # Command Center Stage 2: owner-only presence list.
+            # In-memory only — users seen (authed /api/* request)
+            # within the last N minutes (default 5, ?minutes= clamps
+            # to 1–60). No level/class data exists — username +
+            # last-seen + world only (cc-q4 default: dropped for v1).
+            if not self._is_owner_session() and not self._write_key_ok():
+                return self._send_json({"ok": False, "error": "owner only"}, 403)
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                minutes = int((q.get("minutes") or ["5"])[0])
+            except (TypeError, ValueError):
+                minutes = 5
+            minutes = max(1, min(60, minutes))
+            now = int(time.time())
+            cutoff = now - minutes * 60
+            users = _load_users()
+            with _presence_lock:
+                seen = {u: t for u, t in _presence_seen.items()
+                        if t >= cutoff}
+                # Prune entries older than the widest window so the
+                # map stays bounded between restarts.
+                for u in [u for u, t in _presence_seen.items()
+                          if t < now - 3600]:
+                    del _presence_seen[u]
+            present = [{"username": u, "last_seen": t,
+                        "world": (users.get(u) or {}).get("world", "private")}
+                       for u, t in sorted(seen.items(),
+                                          key=lambda kv: -kv[1])]
+            self._send_json({"ok": True, "users": present,
+                             "window_minutes": minutes})
         elif path == "/api/map":
             self._send_json(_map_state())
         elif path == "/api/semantic/pools":
@@ -9574,9 +11334,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._thumb_impl(path)
         elif path == "/api/maps":
             # v5.6: rich entries — dims, modified time, description — for the picker
+            # v6.4.22 (#17): additive manager fields (size, mtime,
+            # current, readable); the old fields keep their meaning
+            # for old clients. A damaged map or sidecar degrades to
+            # an honest row, never a 500.
             out = []
             vdir = _vault_base()  # v5.27: each vault lists only its own maps
-            for f in sorted(os.listdir(vdir)):
+            try:
+                _entries = sorted(os.listdir(vdir))
+            except OSError:
+                _entries = []
+            for f in _entries:
                 if f in _NON_MAPS or not os.path.isfile(os.path.join(vdir, f)):
                     continue
                 if not (f.endswith(".json") or f.endswith(".txt")):
@@ -9584,12 +11352,28 @@ class Handler(BaseHTTPRequestHandler):
                 # v5.29: every canonical sidecar suffix stays out of the picker
                 if f.endswith(_SIDECAR_SUFFIXES):
                     continue
+                # v6.4.18 (#15): variants are arrangements of a map, not
+                # worlds of their own — they list under their map only.
+                if ".variant-" in f:
+                    continue
                 p = os.path.join(vdir, f)
+                try:
+                    _st = os.stat(p)
+                    size, mtime = _st.st_size, int(_st.st_mtime)
+                except OSError:
+                    continue  # vanished mid-list — the next refresh is honest
                 w = h = None
+                readable = False
                 if f.endswith(".json"):
                     try:
                         m = json.load(open(p))
-                        w, h = m.get("width"), m.get("height")
+                        if isinstance(m, dict):
+                            w, h = m.get("width"), m.get("height")
+                            readable = (isinstance(w, int)
+                                        and not isinstance(w, bool)
+                                        and isinstance(h, int)
+                                        and not isinstance(h, bool)
+                                        and w > 0 and h > 0)
                     except (OSError, ValueError):
                         pass
                 else:
@@ -9597,23 +11381,54 @@ class Handler(BaseHTTPRequestHandler):
                     if dims is None:
                         continue  # don't present arbitrary text/log files as worlds
                     w, h = dims
+                    readable = True
                 meta = {}
                 try:
-                    meta = (json.load(open(_rules_path(f))) or {}).get("meta") or {}
+                    _doc = json.load(open(_rules_path(f)))
+                    if isinstance(_doc, dict) and isinstance(_doc.get("meta"), dict):
+                        meta = _doc["meta"]
                 except (OSError, ValueError):
                     pass
-                try:
-                    mtime = int(os.path.getmtime(p))
-                except OSError:
-                    mtime = 0
                 kind = meta.get("kind") or "overworld"  # v5.42: map kind
                 if kind not in MAP_KINDS:
                     kind = "overworld"
                 out.append({"file": f, "width": w, "height": h,
                             "modified": meta.get("modified") or mtime,
                             "description": meta.get("description") or "",
-                            "kind": kind})
+                            "kind": kind,
+                            "size": size, "mtime": mtime,
+                            "current": f == _current_map,
+                            "readable": readable})
             self._send_json({"maps": out})
+        elif path == "/api/variants":
+            # v6.4.18 (#15): this map's variants in the caller's private
+            # vault. Session-scoped by _auth_activate like /api/maps.
+            me = self._session_user() if PUBLIC_MODE else None
+            if PUBLIC_MODE and not me:
+                return self._send_json({"ok": False, "error": "login required"}, 401)
+            _vq = parse_qs(urlparse(self.path).query)
+            file = _safe_name((_vq.get("file") or [""])[0])
+            if not file or not file.endswith(".json") or _is_variant_file(file):
+                return self._send_json({"ok": False, "error": "file required — pick a .json map"}, 400)
+            vdir = _variant_dir(me)
+            base = _variant_base(file)
+            variants = [_variant_meta(vdir, base, slug)
+                        for slug in sorted(_variant_files(vdir, base))]
+            variants.sort(key=lambda v: (v["created"], v["slug"]))
+            self._send_json({"ok": True, "file": file, "variants": variants,
+                             "max": _VARIANT_MAX})
+        elif path == "/api/room/clipboard":
+            # v6.4.23 (#10): this player's room clipboard (size + source
+            # only — the grids stay server-side). Session-scoped like
+            # /api/variants; the key comes from the session, so no
+            # request field can reach another player's clipboard.
+            _rk = _room_key_for(self)
+            if _rk is None:
+                return self._send_json({"ok": False, "error": "login required"}, 401)
+            with _room_clip_lock:
+                _clip = _room_clipboards.get(_rk)
+            self._send_json({"ok": True, "clipboard": _room_meta(_clip),
+                             "max_cells": _ROOM_MAX_CELLS})
         elif path == "/api/biomes":
             self._send_json({"biomes": [{"id": k, "name": v["name"]} for k, v in core.BIOMES.items()]})
         elif path == "/api/rules":
@@ -9652,6 +11467,7 @@ class Handler(BaseHTTPRequestHandler):
             # answering during the restart gap.
             self._send_json({"dirty": _save_state["dirty"],
                              "last_save": _save_state["last"],
+                             "dirty_changes": _save_state.get("dirty_changes", 0),
                              "play": play["active"],
                              "instance": INSTANCE_ID,
                              "version": APP_VERSION,
@@ -9666,6 +11482,46 @@ class Handler(BaseHTTPRequestHandler):
                              # boot-time art backfill lands.
                              "art_backfill": _ART_BACKFILL["state"],
                              "recovery": _recovery_brief()})
+        elif path == "/api/history":
+            # v6.4.15 (#6): undo/redo history labels for the History panel.
+            # `history` is already the caller's own stack here — in public
+            # mode _auth_activate set it per (user, vault), so one player's
+            # steps never leak to another; local mode uses the ambient one.
+            # Undo entries oldest->newest; each carries the undo_depth a
+            # jump to that row reaches (the row's own step stays applied,
+            # later steps are undone). Redo entries newest-undone first —
+            # the first is the next redo — each with the depth a redo to
+            # it reaches. Capped at 50 entries a side; the stacks cap at
+            # 50 (25 on wide maps) anyway.
+            def _hist_label(cmd):
+                lab = getattr(cmd, "label", None)
+                if lab:
+                    return str(lab)
+                if isinstance(cmd, core.MultiCommand):
+                    sub = cmd.commands[0] if cmd.commands else None
+                    return "stroke " + (getattr(sub, "layer", None) or "tiles")
+                if isinstance(cmd, core.SetTileCommand):
+                    return {"tiles": "paint ground",
+                            "objects": "paint object",
+                            "collision": "paint collision"}.get(
+                                cmd.layer, "paint " + str(cmd.layer))
+                if isinstance(cmd, core.MapSnapshotCommand):
+                    return "generate"
+                return "edit"
+            _undo_list = list(history.undo_stack)[-50:]
+            _redo_list = list(history.redo_stack)[-50:]
+            _base = len(history.undo_stack) - len(_undo_list)
+            _undo_out = [{"index": _base + i, "label": _hist_label(c),
+                          "to": _base + i + 1}
+                         for i, c in enumerate(_undo_list)]
+            _redo_out = [{"index": i, "label": _hist_label(c),
+                          "to": len(history.undo_stack) + i + 1}
+                         for i, c in enumerate(reversed(_redo_list))]
+            return self._send_json({"ok": True,
+                                    "undo_depth": len(history.undo_stack),
+                                    "redo_depth": len(history.redo_stack),
+                                    "undo": _undo_out, "redo": _redo_out})
+
         elif path == "/api/recovery/status":
             # v5.22: Phase 3 — recovery state for the HUD (read-only).
             self._send_json(_recovery_status())
@@ -9776,6 +11632,9 @@ class Handler(BaseHTTPRequestHandler):
             # v5.16: Tiled (mapeditor.org) JSON + companion tileset.
             q = parse_qs(urlparse(self.path).query)
             name = _safe_name((q.get("file") or [""])[0]) or _current_map
+            if _bad_map_name(name) or _is_variant_file(name) or name in _NON_MAPS:
+                return self._send_json({"ok": False,
+                                        "error": "cannot load map"}, 404)
             doc = _export_map_doc(name)
             if not doc:
                 return self._send_json({"ok": False,
@@ -9794,6 +11653,9 @@ class Handler(BaseHTTPRequestHandler):
             # v5.16: the 8-column art strip the Tiled export's gids name.
             q = parse_qs(urlparse(self.path).query)
             name = _safe_name((q.get("file") or [""])[0]) or _current_map
+            if _bad_map_name(name) or _is_variant_file(name) or name in _NON_MAPS:
+                return self._send_json({"ok": False,
+                                        "error": "cannot load map"}, 404)
             doc = _export_map_doc(name)
             if not doc:
                 return self._send_json({"ok": False,
@@ -9814,6 +11676,9 @@ class Handler(BaseHTTPRequestHandler):
             # v5.16: shareable .crumbs.zip — map + sidecars + Tiled + manifest.
             q = parse_qs(urlparse(self.path).query)
             name = _safe_name((q.get("file") or [""])[0]) or _current_map
+            if _bad_map_name(name) or _is_variant_file(name) or name in _NON_MAPS:
+                return self._send_json({"ok": False,
+                                        "error": "cannot build bundle"}, 404)
             data, arcname = _build_bundle(name)
             if not data:
                 return self._send_json({"ok": False,
@@ -9925,10 +11790,31 @@ class Handler(BaseHTTPRequestHandler):
         # seconds. Auth is still checked inside the handler.
         if path.startswith("/api/melody/"):
             return self._do_melody_impl(path, is_post=True)
+        # v6.5 (MMORPG stage 1): presence/position sync skips the vault lock
+        # (see do_GET note). Auth is checked inside the handler.
+        if path.startswith("/api/mmo/"):
+            return self._do_mmo_impl(path, is_post=True)
         if SERVER_ROLE == "cortana" and not _relay_allowed(path):
             return self._send_json({"ok": False,
                                     "error": "Cortana relay is read-only; use Harley for stateful requests"},
                                    403)
+        # Auth break-test: /api/auth/* never touches game globals —
+        # _auth_activate says so itself ("manage their own gates") and
+        # the handlers use only users.json + their own fine-grained
+        # locks. Holding the vault lock through a slow auth request
+        # (a hung login, a slow SMTP send) froze the whole game's API
+        # behind it — proven: /api/auth/me waited 28s behind a sleeping
+        # login. Auth requests serialize on their own lock instead
+        # (same users.json safety as before), and the game never waits
+        # on them. Melody/MMO precedent, Repair Law 17.
+        if PUBLIC_MODE and path.startswith("/api/auth/"):
+            _auth_lock.acquire()
+            try:
+                if not self._auth_activate(path):
+                    return
+                return self._do_POST_impl(path)
+            finally:
+                _auth_lock.release()
         # v5.27: public mode serializes /api/* on the vault lock — one
         # request's globals can never bleed into another's.
         if PUBLIC_MODE and path.startswith("/api/"):
@@ -9941,6 +11827,23 @@ class Handler(BaseHTTPRequestHandler):
                 _vault_lock.release()
         return self._do_POST_impl(path)
 
+    def do_OPTIONS(self):
+        # CORS preflight for the front-door token endpoints ONLY. Any other
+        # path, or any origin but the exact front door, gets no CORS grant.
+        path = urlparse(self.path).path
+        if path not in ("/api/auth/token/issue", "/api/auth/token/issue-2fa"):
+            return self._send_json({"ok": False, "error": "not found"}, 404)
+        if (self.headers.get("Origin") or "").strip() != FRONTDOOR_ORIGIN:
+            return self._send_json({"ok": False, "error": "origin not allowed"},
+                                   403)
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", FRONTDOOR_ORIGIN)
+        self.send_header("Access-Control-Allow-Methods", "POST")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _do_POST_impl(self, path):
         global traits_grid, hero_override  # v5.6: slots/load rebinds these
         global _current_map, mission_run  # v5.12: rename + mission runs
@@ -9948,7 +11851,13 @@ class Handler(BaseHTTPRequestHandler):
         global _warp_guard  # v5.29: portal warps set/clear it in play endpoints
         if not self._is_json_request():
             return self._send_json({"ok": False, "error": "Content-Type must be application/json"}, 415)
-        if not self._same_origin_ok():
+        if path in ("/api/auth/token/issue", "/api/auth/token/issue-2fa"):
+            # Front-door cross-site login: the Origin header must be the
+            # exact front door — enforced here, server-side, not just via
+            # CORS headers. Every other path keeps the same-origin check.
+            if (self.headers.get("Origin") or "").strip() != FRONTDOOR_ORIGIN:
+                return self._send_json({"ok": False, "error": "origin not allowed"}, 403)
+        elif not self._same_origin_ok():
             return self._send_json({"ok": False, "error": "origin/host check failed"}, 403)
         # v5.27: the old blanket write-key gate is gone — _auth_activate
         # (public mode) already enforced session-or-write-key, and local
@@ -10059,14 +11968,27 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/auth/login":
             # brute-force armor: 5 tries/min/IP, then 429 with a cooldown.
-            # Generic failure — never reveal whether the username exists vs
-            # the password missed. v5.27.1 reports tries-left + retry_after
-            # so the login page can show a counter and a cooldown timer.
+            # Login-security package: failures are DISTINCT, not generic —
+            # Lloyd's call (2026-11-15): this is a game, no financial data
+            # sits behind accounts, and a player who mistyped their name
+            # deserves to know which half failed. The rate limit stays.
+            # v5.27.1 reports tries-left + retry_after so the login page
+            # can show a counter and a cooldown timer.
+            # Malformed requests (missing fields) get a 400 BEFORE
+            # the rate limiter — they must not burn a login-bucket
+            # slot (auth break-test A05/A18/A20).
+            _attempt_user = str(body.get("username") or "").strip().lower()[:64]
+            if not _attempt_user or not str(body.get("password") or ""):
+                return self._send_json({"ok": False,
+                                        "error": "enter a username and password"}, 400)
             allowed, tries_left, retry_after = _login_rate(self._client_ip())
             if not allowed:
+                _log_auth_failure(self._client_ip(), _attempt_user,
+                                  "rate_limited", tries_left,
+                                  path="/api/auth/login")
                 return self._send_json({"ok": False, "error": "slow down",
                                         "retry_after": retry_after}, 429)
-            username = str(body.get("username") or "").strip().lower()
+            username = _attempt_user
             password = str(body.get("password") or "")
             users = _load_users()
             rec = users.get(username)
@@ -10075,18 +11997,24 @@ class Handler(BaseHTTPRequestHandler):
                 # work for hostile oversized password fields.
                 _hash_password(password if len(password) <= _MAX_PASSWORD_LEN
                                else "invalid", _new_salt())
-                ok = False
-            else:
-                ok = _verify_password(password, rec)
-            if not ok:
-                return self._send_json({"ok": False, "error": "bad login",
+                _log_auth_failure(self._client_ip(), username,
+                                  "unknown_user", tries_left,
+                                  path="/api/auth/login")
+                return self._send_json({"ok": False, "error": "no such user",
+                                        "tries_left": tries_left}, 401)
+            if not _verify_password(password, rec):
+                _log_auth_failure(self._client_ip(), username,
+                                  "wrong_password", tries_left,
+                                  path="/api/auth/login")
+                return self._send_json({"ok": False, "error": "wrong password",
                                         "tries_left": tries_left}, 401)
             os.makedirs(_user_vault_dir(username), exist_ok=True)
             if rec.get("is_owner"):
                 # v5.56: owner login is device-gated. A correct password
                 # alone is never enough — the request must also present a
-                # registered device token. Generic failure either way:
-                # never reveal whether the password or the device failed.
+                # registered device token. The failure now SAYS so (and
+                # points at the register flow) instead of hiding behind a
+                # generic error.
                 devices = _owner_devices(users)
                 if not devices:
                     # Bootstrap: the first owner login enrolls this device
@@ -10099,10 +12027,16 @@ class Handler(BaseHTTPRequestHandler):
                                f"({dev['label']})")
                 elif not _device_token_ok(users,
                                           self._get_cookie(_DEVICE_COOKIE)):
-                    _log_event(f"{username} blocked: password ok, "
-                               "unregistered device")
-                    return self._send_json({"ok": False, "error": "bad login",
-                                            "tries_left": tries_left}, 401)
+                    _log_auth_failure(self._client_ip(), username,
+                                      "device_blocked", tries_left,
+                                      path="/api/auth/login")
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "password correct — this device isn't registered",
+                         "hint": "register this device from the login screen "
+                                 "('new device? register it here') with a "
+                                 "one-time code from a registered device",
+                         "tries_left": tries_left}, 401)
             # v5.30: 2FA is optional per user. Password right but 2FA on?
             # No session yet — the client trades the challenge for one.
             if rec.get("totp_enabled"):
@@ -10112,6 +12046,209 @@ class Handler(BaseHTTPRequestHandler):
                                         "challenge": challenge})
             self._issue_session(username)
             _log_event(f"{username} logged in")
+            return self._send_json({"ok": True, "username": username,
+                                    "is_owner": bool(rec.get("is_owner")),
+                                    "world": rec.get("world", "private"),
+                                    "email": rec.get("email", ""),
+                                    "totp_enabled": bool(rec.get("totp_enabled"))})
+
+        if path == "/api/auth/device/login":
+            # Command Center Stage 2: device-token login for the
+            # walk-through bypass + GUI launcher. Body: {token}.
+            # Same brute-force armor as /api/auth/login (5 tries/min/IP).
+            # Owner-only by construction: the token is validated with
+            # _device_token_ok, which only matches the OWNER's registered
+            # devices. No session is issued without a valid token.
+            # A missing token is malformed, not a guess — 400 before
+            # the rate limiter so it burns no login-bucket slot.
+            if not str(body.get("token") or ""):
+                return self._send_json({"ok": False,
+                                        "error": "enter a device token"}, 400)
+            allowed, tries_left, retry_after = _login_rate(self._client_ip())
+            if not allowed:
+                _log_auth_failure(self._client_ip(), "",
+                                  "rate_limited", tries_left,
+                                  path="/api/auth/device/login")
+                return self._send_json({"ok": False, "error": "slow down",
+                                        "retry_after": retry_after}, 429)
+            token = str(body.get("token") or "")
+            users = _load_users()
+            dev = _device_token_ok(users, token) if token else None
+            if dev is None:
+                _log_auth_failure(self._client_ip(),
+                                  _owner_username_of(users) or "",
+                                  "bad_device_token", tries_left,
+                                  path="/api/auth/device/login")
+                return self._send_json({"ok": False, "error": "bad device token",
+                                        "tries_left": tries_left}, 401)
+            username = _owner_username()
+            if not username:
+                return self._send_json({"ok": False, "error": "bad login",
+                                        "tries_left": tries_left}, 401)
+            rec = users.get(username) or {}
+            # 2FA: a device token proves the device, not the second
+            # factor — same challenge flow as password login. Nothing
+            # skipped.
+            if rec.get("totp_enabled"):
+                challenge = _2fa_issue(username)
+                _log_event(f"{username} passed device token, 2FA challenge issued")
+                return self._send_json({"ok": False, "need_2fa": True,
+                                        "challenge": challenge})
+            self._issue_session(username)
+            # The browser holds the session + device cookies after
+            # login, exactly as today — this browser is now the
+            # registered device (revocable from the Devices panel).
+            self._queue_device_cookie(token)
+            _log_event(f"{username} logged in via device token")
+            return self._send_json({"ok": True, "username": username,
+                                    "is_owner": True,
+                                    "world": rec.get("world", "private"),
+                                    "email": rec.get("email", ""),
+                                    "totp_enabled": bool(rec.get("totp_enabled"))})
+
+        if path == "/api/auth/token/issue":
+            # Front-door cross-site login, step 1: verify the password
+            # EXACTLY like /api/auth/login (same rate limit, same detailed
+            # errors, same 2FA handling) and mint a single-use 5-minute
+            # login token. The token proves the password only — the owner
+            # device gate is enforced at /api/auth/token/login, never here.
+            # Origin is enforced server-side in _do_POST_impl (front door
+            # only); this handler never sees a request from anywhere else.
+            # Malformed requests (missing fields) get a 400 BEFORE
+            # the rate limiter — they must not burn a login-bucket
+            # slot (auth break-test A05/A18/A20).
+            _attempt_user = str(body.get("username") or "").strip().lower()[:64]
+            if not _attempt_user or not str(body.get("password") or ""):
+                return self._send_json({"ok": False,
+                                        "error": "enter a username and password"}, 400)
+            allowed, tries_left, retry_after = _login_rate(self._client_ip())
+            if not allowed:
+                _log_auth_failure(self._client_ip(), _attempt_user,
+                                  "rate_limited", tries_left,
+                                  path="/api/auth/token/issue")
+                return self._send_json({"ok": False, "error": "slow down",
+                                        "retry_after": retry_after}, 429)
+            username = _attempt_user
+            password = str(body.get("password") or "")
+            users = _load_users()
+            rec = users.get(username)
+            if not isinstance(rec, dict):
+                _hash_password(password if len(password) <= _MAX_PASSWORD_LEN
+                               else "invalid", _new_salt())
+                _log_auth_failure(self._client_ip(), username,
+                                  "unknown_user", tries_left,
+                                  path="/api/auth/token/issue")
+                return self._send_json({"ok": False, "error": "no such user",
+                                        "tries_left": tries_left}, 401)
+            if not _verify_password(password, rec):
+                _log_auth_failure(self._client_ip(), username,
+                                  "wrong_password", tries_left,
+                                  path="/api/auth/token/issue")
+                return self._send_json({"ok": False, "error": "wrong password",
+                                        "tries_left": tries_left}, 401)
+            if rec.get("totp_enabled"):
+                # 2FA is NOT skipped: the front door must complete the
+                # challenge via /api/auth/token/issue-2fa before any token
+                # is minted.
+                challenge = _2fa_issue(username)
+                _log_event(f"{username} passed password (front door), "
+                           "2FA challenge issued")
+                return self._send_json({"ok": False, "need_2fa": True,
+                                        "challenge": challenge})
+            token = _login_token_issue(username)
+            _log_event(f"{username} issued a front-door login token")
+            return self._send_json({"ok": True, "token": token,
+                                    "expires_in": _LOGIN_TOKEN_TTL,
+                                    "username": username})
+
+        if path == "/api/auth/token/issue-2fa":
+            # Front-door cross-site login, step 2: trade the 2FA challenge
+            # + code for the login token. Mirrors /api/auth/2fa/challenge
+            # (same verification, same rate limit) but mints a token
+            # instead of a session — a cross-site session cookie would not
+            # stick in the browser.
+            # Missing challenge/code is malformed, not a guess — 400
+            # before the rate limiter so it burns no login-bucket slot.
+            if not str(body.get("challenge") or ""):
+                return self._send_json({"ok": False,
+                                        "error": "login expired — start over"}, 400)
+            if not str(body.get("code") or ""):
+                return self._send_json({"ok": False,
+                                        "error": "enter the 6-digit code"}, 400)
+            allowed, tries_left, retry_after = _login_rate(self._client_ip())
+            if not allowed:
+                _log_auth_failure(self._client_ip(), "",
+                                  "rate_limited", tries_left,
+                                  path="/api/auth/token/issue-2fa")
+                return self._send_json({"ok": False, "error": "slow down",
+                                        "retry_after": retry_after}, 429)
+            username = _2fa_peek(str(body.get("challenge") or ""))
+            users = _load_users()
+            rec = users.get(username) if username else None
+            if not isinstance(rec, dict) or not rec.get("totp_enabled"):
+                _hash_password("dummy", _new_salt())  # same-cost dummy work
+                _log_auth_failure(self._client_ip(), username or "",
+                                  "bad_code", tries_left,
+                                  path="/api/auth/token/issue-2fa")
+                return self._send_json({"ok": False, "error": "bad login"}, 401)
+            if not self._2fa_code_ok(users, rec, username,
+                                     str(body.get("code") or "")):
+                _log_auth_failure(self._client_ip(), username,
+                                  "bad_code", tries_left,
+                                  path="/api/auth/token/issue-2fa")
+                return self._send_json({"ok": False, "error": "bad code"}, 401)
+            _2fa_redeem(str(body.get("challenge") or ""))
+            token = _login_token_issue(username)
+            _log_event(f"{username} issued a front-door login token (2FA)")
+            return self._send_json({"ok": True, "token": token,
+                                    "expires_in": _LOGIN_TOKEN_TTL,
+                                    "username": username})
+
+        if path == "/api/auth/token/login":
+            # Same-origin only (the game client redeems the fragment token
+            # after the front door hands it over). The token proves the
+            # password — it does NOT bypass the owner device gate: the
+            # same rules as /api/auth/login apply from here on.
+            allowed, tries_left, retry_after = _login_rate(self._client_ip())
+            if not allowed:
+                _log_auth_failure(self._client_ip(), "",
+                                  "rate_limited", tries_left,
+                                  path="/api/auth/token/login")
+                return self._send_json({"ok": False, "error": "slow down",
+                                        "retry_after": retry_after}, 429)
+            username = _login_token_redeem(str(body.get("token") or ""))
+            users = _load_users()
+            rec = users.get(username) if username else None
+            if not isinstance(rec, dict):
+                _log_auth_failure(self._client_ip(), username or "",
+                                  "bad_token", tries_left,
+                                  path="/api/auth/token/login")
+                return self._send_json({"ok": False, "error": "bad token",
+                                        "tries_left": tries_left}, 401)
+            os.makedirs(_user_vault_dir(username), exist_ok=True)
+            if rec.get("is_owner"):
+                devices = _owner_devices(users)
+                if not devices:
+                    dev, raw = _register_device(
+                        users, username,
+                        _device_label_from_ua(self.headers.get("User-Agent")))
+                    self._queue_device_cookie(raw)
+                    _log_event(f"{username} enrolled first device "
+                               f"({dev['label']})")
+                elif not _device_token_ok(users,
+                                          self._get_cookie(_DEVICE_COOKIE)):
+                    _log_auth_failure(self._client_ip(), username,
+                                      "device_blocked", tries_left,
+                                      path="/api/auth/token/login")
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "password correct — this device isn't registered",
+                         "hint": "register this device from the login screen "
+                                 "('new device? register it here') with a "
+                                 "one-time code from a registered device",
+                         "tries_left": tries_left}, 401)
+            self._issue_session(username)
+            _log_event(f"{username} logged in (front-door token)")
             return self._send_json({"ok": True, "username": username,
                                     "is_owner": bool(rec.get("is_owner")),
                                     "world": rec.get("world", "private"),
@@ -10308,10 +12445,8 @@ class Handler(BaseHTTPRequestHandler):
             # accounts by hand.
             if os.environ.get("DISABLE_OPEN_SIGNUP") == "1":
                 return self._send_json({"ok": False, "error": "signup closed"}, 403)
-            allowed, tries_left, retry_after = _login_rate(self._client_ip())
-            if not allowed:
-                return self._send_json({"ok": False, "error": "slow down",
-                                        "retry_after": retry_after}, 429)
+            # Field validation runs BEFORE the rate limiter — a
+            # malformed signup must not burn a login-bucket slot.
             username = str(body.get("username") or "").strip().lower()
             password = str(body.get("password") or "")
             email = str(body.get("email") or "").strip().lower()
@@ -10324,6 +12459,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": False, "error": "password must be 6-1024 characters"}, 400)
             if phone and not _valid_phone(phone):
                 return self._send_json({"ok": False, "error": "enter a valid phone number"}, 400)
+            allowed, tries_left, retry_after = _login_rate(self._client_ip())
+            if not allowed:
+                return self._send_json({"ok": False, "error": "slow down",
+                                        "retry_after": retry_after}, 429)
             # dummy work on the taken paths so timing doesn't leak which
             # field collided — same idea as the login handler.
             users = _load_users()
@@ -10352,10 +12491,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/auth/signup/prepare":
             if os.environ.get("DISABLE_OPEN_SIGNUP") == "1":
                 return self._send_json({"ok": False, "error": "signup closed"}, 403)
-            allowed, tries_left, retry_after = _login_rate(self._client_ip())
-            if not allowed:
-                return self._send_json({"ok": False, "error": "slow down",
-                                        "retry_after": retry_after}, 429)
+            # Field validation runs BEFORE the rate limiter — a
+            # malformed signup must not burn a login-bucket slot.
             username = str(body.get("username") or "").strip().lower()
             password = str(body.get("password") or "")
             email = str(body.get("email") or "").strip().lower()
@@ -10369,6 +12506,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": False, "error": "password must be 6-1024 characters"}, 400)
             if phone and not _valid_phone(phone):
                 return self._send_json({"ok": False, "error": "enter a valid phone number"}, 400)
+            allowed, tries_left, retry_after = _login_rate(self._client_ip())
+            if not allowed:
+                return self._send_json({"ok": False, "error": "slow down",
+                                        "retry_after": retry_after}, 429)
             # dummy work on the taken paths so timing doesn't leak which
             # field collided — same idea as the login handler.
             users = _load_users()
@@ -10396,6 +12537,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/auth/signup/confirm":
             if os.environ.get("DISABLE_OPEN_SIGNUP") == "1":
                 return self._send_json({"ok": False, "error": "signup closed"}, 403)
+            # A missing ticket is malformed, not a guess — 400 before
+            # the rate limiter so it burns no login-bucket slot.
+            if not str(body.get("ticket") or ""):
+                return self._send_json({"ok": False,
+                                        "error": "signup expired — start over"}, 400)
             allowed, tries_left, retry_after = _login_rate(self._client_ip())
             if not allowed:
                 return self._send_json({"ok": False, "error": "slow down",
@@ -10526,8 +12672,19 @@ class Handler(BaseHTTPRequestHandler):
             # (TOTP or single-use recovery code) for a session. A wrong code
             # doesn't burn the challenge (typos happen); the rate limiter
             # bounds guessing, and success consumes it so it can't replay.
-            allowed, _, retry_after = _login_rate(self._client_ip())
+            # Missing challenge/code is malformed, not a guess — 400
+            # before the rate limiter so it burns no login-bucket slot.
+            if not str(body.get("challenge") or ""):
+                return self._send_json({"ok": False,
+                                        "error": "login expired — start over"}, 400)
+            if not str(body.get("code") or ""):
+                return self._send_json({"ok": False,
+                                        "error": "enter the 6-digit code"}, 400)
+            allowed, tries_left, retry_after = _login_rate(self._client_ip())
             if not allowed:
+                _log_auth_failure(self._client_ip(), "",
+                                  "rate_limited", tries_left,
+                                  path="/api/auth/2fa/challenge")
                 return self._send_json({"ok": False, "error": "slow down",
                                         "retry_after": retry_after}, 429)
             username = _2fa_peek(str(body.get("challenge") or ""))
@@ -10535,9 +12692,15 @@ class Handler(BaseHTTPRequestHandler):
             rec = users.get(username) if username else None
             if not isinstance(rec, dict) or not rec.get("totp_enabled"):
                 _hash_password("dummy", _new_salt())  # same-cost dummy work
+                _log_auth_failure(self._client_ip(), username or "",
+                                  "bad_code", tries_left,
+                                  path="/api/auth/2fa/challenge")
                 return self._send_json({"ok": False, "error": "bad login"}, 401)
             if not self._2fa_code_ok(users, rec, username,
                                      str(body.get("code") or "")):
+                _log_auth_failure(self._client_ip(), username,
+                                  "bad_code", tries_left,
+                                  path="/api/auth/2fa/challenge")
                 return self._send_json({"ok": False, "error": "bad code"}, 401)
             _2fa_redeem(str(body.get("challenge") or ""))
             os.makedirs(_user_vault_dir(username), exist_ok=True)
@@ -10577,8 +12740,19 @@ class Handler(BaseHTTPRequestHandler):
             # {username, password, code, label?}: enroll THIS device.
             # Verifies the one-time code AND the owner password, then sets
             # the device cookie and logs in.
+            # Missing fields are malformed, not a guess — 400 before
+            # the rate limiter so they burn no login-bucket slot.
+            if not str(body.get("username") or "").strip() \
+                    or not str(body.get("password") or "") \
+                    or not str(body.get("code") or ""):
+                return self._send_json({"ok": False,
+                                        "error": "enter a username, password, and code"}, 400)
             allowed, tries_left, retry_after = _login_rate(self._client_ip())
             if not allowed:
+                _log_auth_failure(self._client_ip(),
+                                  str(body.get("username") or "").strip().lower()[:64],
+                                  "rate_limited", tries_left,
+                                  path="/api/auth/device/register")
                 return self._send_json({"ok": False, "error": "slow down",
                                         "retry_after": retry_after}, 429)
             username = str(body.get("username") or "").strip().lower()
@@ -10588,12 +12762,25 @@ class Handler(BaseHTTPRequestHandler):
             code_user = _enroll_peek(code)
             users = _load_users()
             rec = users.get(username)
-            ok = (code_user == username and isinstance(rec, dict)
-                  and bool(rec.get("is_owner"))
-                  and _verify_password(password, rec))
-            if not ok:
+            if code_user != username:
                 _hash_password(password, _new_salt())  # dummy work
-                return self._send_json({"ok": False, "error": "bad login",
+                _log_auth_failure(self._client_ip(), username,
+                                  "bad_code", tries_left,
+                                  path="/api/auth/device/register")
+                return self._send_json({"ok": False, "error": "bad code",
+                                        "tries_left": tries_left}, 401)
+            if not isinstance(rec, dict) or not rec.get("is_owner"):
+                _hash_password(password, _new_salt())  # dummy work
+                _log_auth_failure(self._client_ip(), username,
+                                  "unknown_user", tries_left,
+                                  path="/api/auth/device/register")
+                return self._send_json({"ok": False, "error": "no such user",
+                                        "tries_left": tries_left}, 401)
+            if not _verify_password(password, rec):
+                _log_auth_failure(self._client_ip(), username,
+                                  "wrong_password", tries_left,
+                                  path="/api/auth/device/register")
+                return self._send_json({"ok": False, "error": "wrong password",
                                         "tries_left": tries_left}, 401)
             _enroll_redeem(code)  # single-use: burn only after pw verified
             dev, raw = _register_device(
@@ -10704,6 +12891,11 @@ class Handler(BaseHTTPRequestHandler):
             rec["world"] = w
             _save_users(users)
             return self._send_json({"ok": True, "world": w})
+
+        if path.startswith("/api/friends/"):
+            # v6.5: friend codes + map sharing (code/redeem/revoke/
+            # unfriend/share). Session-only; see _do_friends_impl.
+            return self._do_friends_impl(path, body, is_post=True)
 
         if path == "/api/commons/reset":
             # v5.27: owner-only — clears the Commons world. Private vaults
@@ -11206,6 +13398,350 @@ class Handler(BaseHTTPRequestHandler):
                 _mark_dirty()
             _undoable("remove", _do)
             return self._send_json({"ok": True})
+
+        if path == "/api/bulk":
+            # v6.4.x (item 7): bulk object ops — move / duplicate /
+            # delete a whole set of placed objects as ONE undo step.
+            # Body: {op, cells: [{x, y}], dx, dy}. move is
+            # all-or-nothing (a half-moved room is worse than no
+            # move); duplicate skips blocked copies and reports them;
+            # delete clears the cells and drops their names + anchored
+            # patrols (like /api/remove-object). Cells that hold
+            # nothing by the time the call lands are counted as
+            # missing, never an error — the set may have changed
+            # under the client (undo, another edit).
+            op = body.get("op")
+            if op not in ("move", "duplicate", "delete"):
+                return self._send_json({"ok": False,
+                                        "error": "op must be move/duplicate/delete"}, 400)
+            cells_in = body.get("cells")
+            if not isinstance(cells_in, list) or not cells_in:
+                return self._send_json({"ok": True, "noop": True, "applied": 0,
+                                        "skipped": [], "missing": 0, "cells": []})
+            if len(cells_in) > 5000:
+                return self._send_json({"ok": False,
+                                        "error": "at most 5000 cells per bulk op"}, 400)
+            try:
+                dx, dy = int(body.get("dx", 0)), int(body.get("dy", 0))
+            except (TypeError, ValueError):
+                return self._send_json({"ok": False,
+                                        "error": "dx/dy ints required"}, 400)
+            # Resolve the set: dedupe, drop out-of-bounds + empties.
+            seen = set()
+            cells = []
+            missing = 0
+            for c in cells_in:
+                if not isinstance(c, dict):
+                    continue
+                try:
+                    x, y = int(c.get("x")), int(c.get("y"))
+                except (TypeError, ValueError):
+                    continue
+                if (x, y) in seen:
+                    continue
+                seen.add((x, y))
+                if not (0 <= x < world.width and 0 <= y < world.height):
+                    missing += 1
+                    continue
+                v = world.object_layer[y][x]
+                if v is None:
+                    missing += 1
+                    continue
+                cells.append((x, y, v))
+            if not cells:
+                return self._send_json({"ok": True, "noop": True, "applied": 0,
+                                        "skipped": [], "missing": missing,
+                                        "cells": []})
+            if op == "delete":
+                def _do():
+                    names_touched = False
+                    for (x, y, _v) in cells:
+                        world.object_layer[y][x] = None
+                        if object_names.pop(_name_key(x, y), None):
+                            names_touched = True
+                    if names_touched:
+                        _save_names(_current_map)
+                    dead = {(x, y) for (x, y, _v) in cells}
+                    _patrols[:] = [p for p in _patrols
+                                   if (p.get("x"), p.get("y")) not in dead]
+                    _save_patrols()
+                    _mark_dirty()
+                _undoable("bulk delete", _do)
+                echo = [{"x": x, "y": y, "v": None, "layer": "objects"}
+                        for (x, y, _v) in cells]
+                return self._send_json({"ok": True, "applied": len(cells),
+                                        "skipped": [], "missing": missing,
+                                        "cells": echo})
+            # move + duplicate share the destination math; move is
+            # atomic, duplicate is best-effort per cell.
+            dests = []
+            skipped = []
+            srcset = {(x, y) for (x, y, _v) in cells}
+            for (x, y, v) in cells:
+                tx, ty = x + dx, y + dy
+                if not (0 <= tx < world.width and 0 <= ty < world.height):
+                    skipped.append({"x": x, "y": y, "reason": "off the map"})
+                    continue
+                occ = world.object_layer[ty][tx]
+                if occ is not None and (tx, ty) not in srcset:
+                    skipped.append({"x": x, "y": y,
+                                    "reason": "something's already there"})
+                    continue
+                dests.append((x, y, tx, ty, v))
+            if op == "move":
+                if skipped:
+                    b = skipped[0]
+                    return self._send_json({"ok": False, "error":
+                        "blocked at (%d,%d): %s" % (b["x"] + dx, b["y"] + dy,
+                                                    b["reason"]),
+                        "skipped": skipped}, 400)
+                if dx == 0 and dy == 0:
+                    return self._send_json({"ok": True, "noop": True, "applied": 0,
+                                            "skipped": [], "missing": missing,
+                                            "cells": []})
+                def _do():
+                    # clear every source first, then place every
+                    # destination — an intra-set shuffle (A moves onto
+                    # B's old cell) never overwrites a live member.
+                    for (x, y, _tx, _ty, _v) in dests:
+                        world.object_layer[y][x] = None
+                    names_touched = False
+                    for (x, y, tx, ty, v) in dests:
+                        world.object_layer[ty][tx] = copy.deepcopy(v)
+                        nm = object_names.pop(_name_key(x, y), None)
+                        if nm:
+                            object_names[_name_key(tx, ty)] = nm
+                            names_touched = True
+                    if names_touched:
+                        _save_names(_current_map)
+                    for p in _patrols:
+                        if (p.get("x"), p.get("y")) in srcset:
+                            shifted = [[sx + dx, sy + dy] for sx, sy in p["points"]]
+                            if all(0 <= sx < world.width and 0 <= sy < world.height
+                                   and _walkable(sx, sy) for sx, sy in shifted):
+                                p["points"] = shifted
+                            p["x"], p["y"] = p["x"] + dx, p["y"] + dy
+                    _save_patrols()
+                    _mark_dirty()
+                _undoable("bulk move", _do)
+                echo = ([{"x": x, "y": y, "v": None, "layer": "objects"}
+                         for (x, y, _tx, _ty, _v) in dests] +
+                        [{"x": tx, "y": ty, "v": copy.deepcopy(v),
+                          "layer": "objects"}
+                         for (_x, _y, tx, ty, v) in dests])
+                return self._send_json({"ok": True, "applied": len(dests),
+                                        "skipped": [], "missing": missing,
+                                        "cells": echo})
+            # duplicate — copies are new instances: no names, no patrols,
+            # and no hero flag. Heroes are unique (the first in scan
+            # order is the PC), so a cloned hero could steal the role
+            # (break round 2, R2-8). Kind-level attrs — size, flavor,
+            # role, interactive — do copy: the copy IS that kind.
+            def _dup_value(v):
+                nv = copy.deepcopy(v)
+                if isinstance(nv, dict):
+                    nv.pop("hero", None)
+                return nv
+            def _do():
+                for (x, y, tx, ty, v) in dests:
+                    world.object_layer[ty][tx] = _dup_value(v)
+                _mark_dirty()
+            _undoable("bulk duplicate", _do)
+            echo = [{"x": tx, "y": ty, "v": _dup_value(v),
+                      "layer": "objects"}
+                    for (_x, _y, tx, ty, v) in dests]
+            return self._send_json({"ok": True, "applied": len(dests),
+                                    "skipped": skipped, "missing": missing,
+                                    "cells": echo})
+
+        if path == "/api/room/copy":
+            # v6.4.23 (#10): copy a rectangle of the OPEN world (live,
+            # unsaved edits included) into this player's clipboard.
+            # Body: {x0, y0, x1, y1, source?}. A source naming any
+            # other world is refused plainly — open that world first;
+            # no request field can read another vault's files.
+            _rk = _room_key_for(self)
+            if _rk is None:
+                return self._send_json({"ok": False, "error": "login required"}, 401)
+            _src = body.get("source")
+            if _src is not None and _safe_name(str(_src)) != _current_map:
+                return self._send_json(
+                    {"ok": False,
+                     "error": "copy reads the open world — open that world first, then copy"}, 400)
+            try:
+                _x0, _y0 = int(body.get("x0")), int(body.get("y0"))
+                _x1, _y1 = int(body.get("x1")), int(body.get("y1"))
+            except (TypeError, ValueError):
+                return self._send_json({"ok": False,
+                                        "error": "x0/y0/x1/y1 ints required"}, 400)
+            if isinstance(body.get("x0"), bool) or isinstance(body.get("y0"), bool) \
+                    or isinstance(body.get("x1"), bool) or isinstance(body.get("y1"), bool):
+                return self._send_json({"ok": False,
+                                        "error": "x0/y0/x1/y1 ints required"}, 400)
+            _x0, _x1 = min(_x0, _x1), max(_x0, _x1)
+            _y0, _y1 = min(_y0, _y1), max(_y0, _y1)
+            if not (0 <= _x0 and 0 <= _y0 and _x1 < world.width
+                    and _y1 < world.height):
+                return self._send_json({"ok": False,
+                                        "error": "that section reaches off the map"}, 400)
+            _cells = (_x1 - _x0 + 1) * (_y1 - _y0 + 1)
+            if _cells > _ROOM_MAX_CELLS:
+                return self._send_json(
+                    {"ok": False,
+                     "error": f"that section is {_cells} cells — the limit is {_ROOM_MAX_CELLS} cells (50x50)"}, 400)
+            if not _room_layers_sane():
+                return self._send_json(
+                    {"ok": False,
+                     "error": "map layers are malformed; re-save the map to repair it"}, 400)
+            _clip = _room_build_clip(_x0, _y0, _x1, _y1)
+            with _room_clip_lock:
+                _room_clipboards[_rk] = _clip
+            return self._send_json({"ok": True, "clipboard": _room_meta(_clip)})
+
+        if path == "/api/room/clear":
+            # v6.4.23 (#10): drop this player's clipboard.
+            _rk = _room_key_for(self)
+            if _rk is None:
+                return self._send_json({"ok": False, "error": "login required"}, 401)
+            with _room_clip_lock:
+                _room_clipboards.pop(_rk, None)
+            return self._send_json({"ok": True, "clipboard": None})
+
+        if path == "/api/room/paste":
+            # v6.4.23 (#10): paste the clipboard into the OPEN world
+            # with its top-left at {x, y} as ONE undo step. Any part
+            # off the map refuses plainly (no silent clipping).
+            # Unmatched tile/object ids (preflight vs this vault's
+            # tiles) apply only with {confirm: true}; without it the
+            # reply lists them and nothing is applied. With confirm,
+            # unmatched cells keep the target's existing value and the
+            # reply reports exactly what was skipped.
+            _rk = _room_key_for(self)
+            if _rk is None:
+                return self._send_json({"ok": False, "error": "login required"}, 401)
+            try:
+                _ax, _ay = int(body.get("x")), int(body.get("y"))
+            except (TypeError, ValueError):
+                return self._send_json({"ok": False,
+                                        "error": "x/y ints required"}, 400)
+            if isinstance(body.get("x"), bool) or isinstance(body.get("y"), bool):
+                return self._send_json({"ok": False,
+                                        "error": "x/y ints required"}, 400)
+            with _room_clip_lock:
+                _raw = _room_clipboards.get(_rk)
+            if not _raw:
+                return self._send_json(
+                    {"ok": False,
+                     "error": "nothing copied yet — copy a section first"}, 400)
+            _clean = _room_sanitize(_raw)
+            if _clean is None:
+                return self._send_json(
+                    {"ok": False,
+                     "error": "the copied section is damaged — copy it again"}, 400)
+            _w, _h = _clean["w"], _clean["h"]
+            if not (0 <= _ax and 0 <= _ay and _ax + _w <= world.width
+                    and _ay + _h <= world.height):
+                return self._send_json(
+                    {"ok": False,
+                     "error": f"a {_w}x{_h} section doesn't fit there — pick a spot fully inside the map"}, 400)
+            if not _room_layers_sane():
+                return self._send_json(
+                    {"ok": False,
+                     "error": "map layers are malformed; re-save the map to repair it"}, 400)
+            _unmatched = _room_preflight(_clean)
+            if _unmatched and body.get("confirm") is not True:
+                return self._send_json(
+                    {"ok": True, "needs_confirm": True, "applied": 0,
+                     "unmatched": _unmatched,
+                     "clipboard": _room_meta(_raw)})
+            _skip = {(u["tid"], u["layer"]) for u in _unmatched}
+            _result = {"applied": 0, "skipped": [], "names_set": 0,
+                       "patrols_added": 0, "patrols_removed": 0,
+                       "patrols_skipped": 0}
+            _skipped_counts = {}
+            def _note_skip(tid, layer):
+                _skipped_counts[(tid, layer)] = _skipped_counts.get((tid, layer), 0) + 1
+            def _do():
+                # Plain patrols anchored in the paste rect belonged to
+                # the objects being overwritten — they end with them
+                # (mission/hazard routes are left to their missions).
+                _kept = []
+                for _p in _patrols:
+                    if (_p.get("x") is not None and _p.get("y") is not None
+                            and _ax <= _p["x"] < _ax + _w
+                            and _ay <= _p["y"] < _ay + _h
+                            and _p.get("mission_id") is None
+                            and not _p.get("hazard")):
+                        _result["patrols_removed"] += 1
+                    else:
+                        _kept.append(_p)
+                _patrols[:] = _kept
+                for _dy in range(_h):
+                    for _dx in range(_w):
+                        _tx, _ty = _ax + _dx, _ay + _dy
+                        _tv = _clean["tiles"][_dy][_dx]
+                        if isinstance(_tv, tuple) or (_tv and (_tv, "tiles") in _skip):
+                            _note_skip(_tv[1] if isinstance(_tv, tuple) else _tv, "tiles")
+                        else:
+                            world.data[_ty][_tx] = _tv
+                            _result["applied"] += 1
+                        _ov = _clean["objects"][_dy][_dx]
+                        _otid = core.obj_tid(_ov) if _ov is not None else None
+                        if isinstance(_ov, tuple) or (_ov is not None and (_otid, "objects") in _skip):
+                            _note_skip(_ov[1] if isinstance(_ov, tuple) else _otid, "objects")
+                        else:
+                            world.object_layer[_ty][_tx] = copy.deepcopy(_ov)
+                            _result["applied"] += 1
+                            _nm = _clean["names"].get(f"{_dx},{_dy}")
+                            if _nm:
+                                object_names[_name_key(_tx, _ty)] = _nm
+                                _result["names_set"] += 1
+                            else:
+                                object_names.pop(_name_key(_tx, _ty), None)
+                        _cv = _clean["collision"][_dy][_dx]
+                        if isinstance(_cv, tuple):
+                            _note_skip(_cv[1], "collision")
+                        else:
+                            world.collision_layer[_ty][_tx] = _cv
+                            _result["applied"] += 1
+                # Carried routes land only if they still validate on
+                # the pasted ground (anchor character present, stops
+                # walkable) — a route that can't travel is skipped
+                # and counted, never half-placed.
+                for _p in _clean["patrols"]:
+                    _pts = [[_ax + _px, _ay + _py] for _px, _py in _p["points"]]
+                    _vpts, _perr = _validate_patrol_points(_pts)
+                    if _perr:
+                        _result["patrols_skipped"] += 1
+                        continue
+                    _rec = {"id": _patrol_seq["next"],
+                            "tile_id": _p["tile_id"], "points": _vpts}
+                    if _p["anchor"] is not None:
+                        _pax, _pay = _ax + _p["anchor"][0], _ay + _p["anchor"][1]
+                        _vax, _vay, _aerr = _validate_patrol_anchor(
+                            _p["tile_id"], _pax, _pay)
+                        if _aerr:
+                            _result["patrols_skipped"] += 1
+                            continue
+                        _rec["x"], _rec["y"] = _vax, _vay
+                    elif _p["tile_id"] not in assets.tiles:
+                        _result["patrols_skipped"] += 1
+                        continue
+                    if _p.get("pauses"):
+                        _rec["pauses"] = _p["pauses"]
+                    _patrol_seq["next"] += 1
+                    _patrols.append(_rec)
+                    _result["patrols_added"] += 1
+                _save_names(_current_map)
+                _save_patrols()
+                _mark_dirty()
+            _undoable("paste room section", _do)
+            _result["skipped"] = [
+                {"tid": _t, "layer": _l, "count": _c}
+                for (_t, _l), _c in _skipped_counts.items()]
+            _log_event(f"pasted a {_w}x{_h} room section at ({_ax},{_ay})")
+            return self._send_json({"ok": True, "needs_confirm": False,
+                                    "unmatched": _unmatched, **_result})
 
         if path == "/api/custom-tiles":
             # v3.0: import image(s) as a tile — body: {name, preset,
@@ -12403,6 +14939,47 @@ class Handler(BaseHTTPRequestHandler):
                 _sync_rev_from_stack(history.undo_stack, "after")
             return self._send_json({"ok": ok})
 
+        if path == "/api/history_jump":
+            # v6.4.15 (#6): jump the undo stack to a depth in one request —
+            # undo (or redo) repeatedly until undo_depth == to. One dirty
+            # mark for the whole jump, rev sync + one birth event per step,
+            # exactly like /api/undo and /api/redo do per step. Out-of-range
+            # targets clamp (to < 0 -> 0, to > max -> max); a jump to the
+            # current depth is a no-op ok.
+            try:
+                _to = int(body.get("to", 0))
+            except (TypeError, ValueError):
+                return self._send_json({"ok": False,
+                                        "error": "to must be a number"}, 400)
+            _max_depth = len(history.undo_stack) + len(history.redo_stack)
+            _to = max(0, min(_to, _max_depth))
+            _moved = 0
+            if _to < len(history.undo_stack):
+                while len(history.undo_stack) > _to:
+                    _cmd = history.undo_stack[-1]
+                    if not history.undo():
+                        break
+                    _birth_record("undo", _cmd, forward=False)
+                    _moved += 1
+                if _moved:
+                    _mark_dirty()
+                    _sync_rev_from_stack(history.redo_stack, "before")
+            elif _to > len(history.undo_stack):
+                while len(history.undo_stack) < _to:
+                    _cmd = (history.redo_stack[-1]
+                            if history.redo_stack else None)
+                    if not history.redo():
+                        break
+                    if _cmd is not None:
+                        _birth_record("redo", _cmd, forward=True)
+                    _moved += 1
+                if _moved:
+                    _mark_dirty()
+                    _sync_rev_from_stack(history.undo_stack, "after")
+            return self._send_json({"ok": True, "moved": _moved,
+                                    "undo_depth": len(history.undo_stack),
+                                    "redo_depth": len(history.redo_stack)})
+
         if path == "/api/generate-overlay":
             # v5.23: apply a generated biome to the current ground only.
             # Objects, collision, rules, nature and names are preserved.
@@ -12584,7 +15161,12 @@ class Handler(BaseHTTPRequestHandler):
                 w, h = int(body.get("width", world.width)), int(body.get("height", world.height))
             except (TypeError, ValueError):
                 return self._send_json({"ok": False, "error": "width/height ints required"}, 400)
-            w, h = max(4, min(MAP_MAX, w)), max(4, min(MAP_MAX, h))
+            # v6.5: a grown map is bigger than MAP_MAX — the cap must never
+            # force-shrink it (a resize dialog showing 600x600 used to
+            # silently shrink it to 500x500). Manual resize still can't
+            # GROW past MAP_MAX; only the growing map grows past it.
+            w = max(4, min(max(MAP_MAX, world.width), w))
+            h = max(4, min(max(MAP_MAX, world.height), h))
             if w == world.width and h == world.height:
                 return self._send_json({"ok": True, "noop": True})
             def _do():
@@ -12614,6 +15196,7 @@ class Handler(BaseHTTPRequestHandler):
                             schema=SCHEMA_VERSION)  # v5.16: stamp the schema
             if ok:
                 _save_state["dirty"] = False  # v5.61: manual save clears dirty
+                _save_state["dirty_changes"] = 0  # v6.4.15 (#5): a manual save clears the count too — /api/save bypasses _save_now
                 _save_rules(name)  # v3.7
                 _save_missions(name)  # v5.12: Melody's missions ride along
                 _checkpoint_save()  # v5.21.x: checkpoint rides alongside the save
@@ -12624,6 +15207,14 @@ class Handler(BaseHTTPRequestHandler):
             name = _safe_name(body.get("filename"))
             if not name:
                 return self._send_json({"ok": False, "error": "filename required"}, 400)
+            # v6.4.22 (#17): variants are arrangements of a world,
+            # never the open world itself — they load through
+            # /api/variants/load, so a variant filename here is a
+            # forged or stale request and refuses plainly.
+            if _bad_map_name(name):
+                return self._send_json({"ok": False, "error": "that name can't be used"}, 400)
+            if _is_variant_file(name):
+                return self._send_json({"ok": False, "error": "variants load from the Variants section"}, 400)
             p = _vpath(name)
             if not os.path.isfile(p):
                 # v5.27: shipped starter templates stay global — a vault
@@ -12633,9 +15224,18 @@ class Handler(BaseHTTPRequestHandler):
                 if not os.path.isfile(p):
                     return self._send_json({"ok": False, "error": "file not found"}, 404)
             # v5.29: one shared switch path (loads portals too)
-            ok, _meta = _switch_map(name, p)
-            return self._send_json({"ok": ok, "width": world.width,
-                                    "height": world.height, "rules": rules})
+            # v6.5.2 (C1/H2+M7): force:true reverts — reloads even
+            # with unsaved changes; without it a dirty same-map load
+            # is a no-op, reported so the client can warn instead.
+            ok, meta = _switch_map(name, p,
+                                   force=bool(body.get("force")))
+            resp = {"ok": ok, "width": world.width,
+                    "height": world.height, "rules": rules,
+                    "kind": _map_kind(name) if ok else None}
+            if ok and meta and meta.get("noop"):
+                resp["noop"] = True
+                resp["reason"] = meta.get("reason") or "unsaved changes"
+            return self._send_json(resp)
 
         if path == "/api/height-set":
             # v5.29: the height/depth tool — one POST per stroke.
@@ -12915,27 +15515,149 @@ class Handler(BaseHTTPRequestHandler):
             # v5.6: one-tap map check — spawn, reachability, tile ids
             return self._send_json({"ok": True, "issues": _validate_map()})
 
+        if path == "/api/repair_bad_tiles":
+            # v6.4.15 (#18): one-tap fix for the mismatch warning — clear
+            # every cell referencing a missing tile id (ground -> 0,
+            # object -> None, the same clearing tile-delete does) as ONE
+            # undo step. No bad cells: a no-op ok (no undo step, no dirty
+            # mark). The predicate is re-checked inside the undo step,
+            # so a cell whose tile exists is never cleared. Public mode
+            # scoping comes free: do_POST already ran _auth_activate
+            # under the vault lock, so this only ever touches the
+            # caller's own world, like /api/paint and /api/bulk.
+            for _lname, _layer in (("tiles", world.data),
+                                   ("objects", world.object_layer)):
+                if (not isinstance(_layer, list) or len(_layer) != world.height
+                        or any(not isinstance(_r, list) or len(_r) != world.width
+                               for _r in _layer)):
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "map layers are malformed; re-save the map to repair it"}, 400)
+            def _bad_tid(tid):
+                if not tid:
+                    return False
+                try:
+                    return tid not in assets.tiles
+                except TypeError:
+                    return True   # an unhashable id can't be a known tile
+            _targets = []
+            for _y in range(world.height):
+                for _x in range(world.width):
+                    if _bad_tid(world.data[_y][_x]):
+                        _targets.append((_x, _y, "tiles"))
+                    if _bad_tid(core.obj_tid(world.object_layer[_y][_x])):
+                        _targets.append((_x, _y, "objects"))
+            if not _targets:
+                return self._send_json({"ok": True, "cleared": 0, "tids": []})
+            _cleared = []
+            def _do():
+                for (_x, _y, _layer) in _targets:
+                    if _layer == "tiles":
+                        _tid = world.data[_y][_x]
+                        if _bad_tid(_tid):
+                            world.data[_y][_x] = 0
+                            _cleared.append(_tid)
+                    else:
+                        _tid = core.obj_tid(world.object_layer[_y][_x])
+                        if _bad_tid(_tid):
+                            world.object_layer[_y][_x] = None
+                            _cleared.append(_tid)
+                _mark_dirty()
+            _undoable("repair broken tiles", _do)
+            _tids = []
+            for _t in _cleared:
+                if _t not in _tids:
+                    _tids.append(_t)
+            _log_event(f"repaired {len(_cleared)} broken tile cell(s)")
+            return self._send_json({"ok": True, "cleared": len(_cleared),
+                                    "tids": _tids})
+
         if path == "/api/maps/rename":
             # v5.6: rename a map + its sidecars
+            # v6.4.22 (#17): every refusal is decided before the
+            # first move, and a failed move rolls the earlier ones
+            # back — a rename is whole or it does not happen.
             src = _safe_name(body.get("from"))
             dst = _safe_name(body.get("to"))
             if not src or not dst:
                 return self._send_json({"ok": False, "error": "from/to required"}, 400)
+            if _bad_map_name(src) or _bad_map_name(dst):
+                return self._send_json({"ok": False, "error": "that name can't be used — try letters or numbers"}, 400)
             if not dst.endswith(".json"):
                 dst += ".json"
-            if os.path.exists(_vpath(dst)):
+            if _bad_map_name(dst):
+                return self._send_json({"ok": False, "error": "that name can't be used — try letters or numbers"}, 400)
+            if _is_variant_file(src) or _is_variant_file(dst):
+                return self._send_json({"ok": False, "error": "names can't contain .variant-"}, 400)
+            if not dst[:-5].strip(" ."):
+                return self._send_json({"ok": False, "error": "give the world a name"}, 400)
+            if dst == src:
+                return self._send_json({"ok": False, "error": "that is already the name"}, 400)
+            src_base = src[:-5] if src.endswith(".json") else src
+            dst_base = dst[:-5]
+            if not os.path.isfile(_vpath(src)) and not any(
+                    os.path.isfile(p) for p in _map_sidecars(src)):
+                return self._send_json({"ok": False, "error": "that world is already gone"}, 404)
+            _vme = self._session_user() if PUBLIC_MODE else None
+            _vdir = _variant_dir(_vme)
+            _same_store = (_vault_base() == _vdir)
+            _variant_moves = []
+            if _same_store:
+                try:
+                    for _f in os.listdir(_vdir):
+                        if _f.startswith(src_base + ".variant-"):
+                            _variant_moves.append(_f)
+                        elif _f.startswith(dst_base + ".variant-"):
+                            return self._send_json({"ok": False, "error": "name taken"}, 409)
+                except OSError:
+                    pass
+            if any(os.path.exists(p) for p in _map_sidecars(dst)):
                 return self._send_json({"ok": False, "error": "name taken"}, 409)
-            moved = 0
-            for p in _map_sidecars(src):
-                if os.path.isfile(p):
-                    base = dst[:-5] if dst.endswith(".json") else dst
-                    ext = p[len(_vpath(src[:-5] if src.endswith(".json") else src)):]
-                    os.rename(p, _vpath(base + ext))
-                    moved += 1
+            # v6.4.22 (#17): the world's autosave rides its rename,
+            # so unsaved-then-autosaved paint still loads back
+            # under the new name instead of orphaning.
+            _auto_src = "autosave_" + src_base
+            _auto_dst = "autosave_" + dst_base
+            _auto_moves = []
+            for _ext in (".json",) + _SIDECAR_SUFFIXES:
+                _p = _vpath(_auto_src + _ext)
+                if os.path.isfile(_p):
+                    if os.path.exists(_vpath(_auto_dst + _ext)):
+                        return self._send_json({"ok": False, "error": "name taken"}, 409)
+                    _auto_moves.append((_p, _vpath(_auto_dst + _ext)))
+            moved_pairs = []
+            try:
+                for p in _map_sidecars(src):
+                    if os.path.isfile(p):
+                        ext = p[len(_vpath(src_base)):]
+                        q = _vpath(dst_base + ext)
+                        os.rename(p, q)
+                        moved_pairs.append((q, p))
+                for _p, _q in _auto_moves:
+                    os.rename(_p, _q)
+                    moved_pairs.append((_q, _p))
+                # v6.4.18 (#15): a map's variants ride its rename
+                # (same world, new name) — in the private store when
+                # the map lives there; a Commons rename leaves
+                # private variants keyed to the old name.
+                for _f in _variant_moves:
+                    _q = os.path.join(_vdir, dst_base + _f[len(src_base):])
+                    _p = os.path.join(_vdir, _f)
+                    os.rename(_p, _q)
+                    moved_pairs.append((_q, _p))
+            except OSError:
+                for _q, _p in reversed(moved_pairs):
+                    try:
+                        os.rename(_q, _p)
+                    except OSError:
+                        pass
+                return self._send_json({"ok": False, "error": "couldn't rename that world — nothing was renamed"}, 500)
+            if not moved_pairs:
+                return self._send_json({"ok": False, "error": "that world is already gone"}, 404)
             if _current_map == src:
                 _current_map = dst
             _log_event(f"renamed {src} -> {dst}")
-            return self._send_json({"ok": moved > 0, "file": dst})
+            return self._send_json({"ok": True, "file": dst})
 
         if path == "/api/maps/duplicate":
             # v5.6: copy a map + its sidecars (shutil is imported at module top)
@@ -12948,6 +15670,13 @@ class Handler(BaseHTTPRequestHandler):
                 dst = base + " copy.json"
             if not dst.endswith(".json"):
                 dst += ".json"
+            if _is_variant_file(dst):
+                return self._send_json({"ok": False, "error": "names can't contain .variant-"}, 400)
+            if _bad_map_name(src) or _bad_map_name(dst) or _is_variant_file(src):
+                return self._send_json({"ok": False, "error": "that name can't be used — try letters or numbers"}, 400)
+            if not os.path.isfile(_vpath(src)) and not any(
+                    os.path.isfile(p) for p in _map_sidecars(src)):
+                return self._send_json({"ok": False, "error": "that world is already gone"}, 404)
             if os.path.exists(_vpath(dst)):
                 return self._send_json({"ok": False, "error": "name taken"}, 409)
             copied = 0
@@ -12963,26 +15692,84 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/maps/delete":
             # v5.6: delete moves to _trash/ — never permanent (house rule)
+            # v6.4.22 (#17): the open world is never deleted out
+            # from under the editor; a missing world answers plainly;
+            # a failed move rolls back. Deleting any other world
+            # never touches the open world's unsaved state.
             name = _safe_name(body.get("file"))
             if not name:
                 return self._send_json({"ok": False, "error": "file required"}, 400)
+            if _bad_map_name(name):
+                return self._send_json({"ok": False, "error": "that name can't be used"}, 400)
+            if _is_variant_file(name):
+                return self._send_json({"ok": False, "error": "names can't contain .variant-"}, 400)
             if name == DEFAULT_SAVE:
                 return self._send_json({"ok": False, "error": "cannot delete the default map"}, 400)
-            os.makedirs(_trash_dir(), exist_ok=True)
-            moved = 0
+            if name == _current_map:
+                return self._send_json({"ok": False, "current": True,
+                                        "error": "That world is open right now — open a different world first, then delete it."}, 409)
             src_base = name[:-5] if name.endswith(".json") else name
-            for p in _map_sidecars(name):
-                if os.path.isfile(p):
-                    ext = p[len(_vpath(src_base)):]
-                    dest = os.path.join(_trash_dir(), src_base + ext)
+            targets = [p for p in _map_sidecars(name) if os.path.isfile(p)]
+            if not name.endswith(".json") and os.path.isfile(_vpath(name)):
+                targets.append(_vpath(name))  # legacy .txt main file
+            # v6.4.22 (#17): the world's autosave trashes with it —
+            # a deleted world leaves no orphan recovery copy behind.
+            for _ext in (".json",) + _SIDECAR_SUFFIXES:
+                _p = _vpath("autosave_" + src_base + _ext)
+                if os.path.isfile(_p):
+                    targets.append(_p)
+            _vme = self._session_user() if PUBLIC_MODE else None
+            _vdir = _variant_dir(_vme)
+            _variant_names = []
+            if _vault_base() == _vdir:
+                try:
+                    _variant_names = [f for f in os.listdir(_vdir)
+                                      if f.startswith(src_base + ".variant-")]
+                except OSError:
+                    _variant_names = []
+            if not targets and not _variant_names:
+                return self._send_json({"ok": False, "error": "that world is already gone"}, 404)
+            try:
+                os.makedirs(_trash_dir(), exist_ok=True)
+            except OSError:
+                return self._send_json({"ok": False, "error": "couldn't move that world to trash — nothing was deleted"}, 500)
+            moved_pairs = []
+            try:
+                for p in targets:
+                    if p == _vpath(name) and not name.endswith(".json"):
+                        stem, ext = name, ""
+                    elif os.path.basename(p).startswith("autosave_"):
+                        stem, ext = os.path.basename(p), ""
+                    else:
+                        stem = src_base
+                        ext = p[len(_vpath(src_base)):]
+                    dest = os.path.join(_trash_dir(), stem + ext)
                     n = 1
                     while os.path.exists(dest):
-                        dest = os.path.join(_trash_dir(), f"{src_base}.{n}{ext}")
+                        dest = os.path.join(_trash_dir(), f"{stem}.{n}{ext}")
                         n += 1
                     os.rename(p, dest)
-                    moved += 1
+                    moved_pairs.append((dest, p))
+                # v6.4.18 (#15): the map's variants trash with it
+                # (same recoverable move, never permanent).
+                for _f in _variant_names:
+                    _dest = os.path.join(_trash_dir(), _f)
+                    _n = 1
+                    while os.path.exists(_dest):
+                        _dest = os.path.join(_trash_dir(), f"{_f}.{_n}")
+                        _n += 1
+                    _src = os.path.join(_vdir, _f)
+                    os.rename(_src, _dest)
+                    moved_pairs.append((_dest, _src))
+            except OSError:
+                for _dest, _src in reversed(moved_pairs):
+                    try:
+                        os.rename(_dest, _src)
+                    except OSError:
+                        pass
+                return self._send_json({"ok": False, "error": "couldn't move that world to trash — nothing was deleted"}, 500)
             _log_event(f"trashed {name}")
-            return self._send_json({"ok": moved > 0})
+            return self._send_json({"ok": True, "file": name})
 
         if path == "/api/maps/import":
             # v5.6: load a map JSON someone sends you (validated on the way in)
@@ -12992,9 +15779,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": False, "error": "filename + data required"}, 400)
             if not name.endswith(".json"):
                 name += ".json"
+            if _is_variant_file(name):
+                return self._send_json({"ok": False, "error": "names can't contain .variant-"}, 400)
             try:
                 w, h = int(data["width"]), int(data["height"])
-                assert 1 <= w <= MAP_MAX and 1 <= h <= MAP_MAX  # v5.42: was 256
+                assert 1 <= w <= GROW_MAX and 1 <= h <= GROW_MAX  # v6.5: was MAP_MAX — a grown map must import too
                 for key in ("tiles", "objects", "collision"):
                     rows = data[key]
                     assert isinstance(rows, list) and len(rows) == h
@@ -13023,6 +15812,9 @@ class Handler(BaseHTTPRequestHandler):
                                         "error": "name required"}, 400)
             if not name.endswith(".json"):
                 name += ".json"
+            if _is_variant_file(name):
+                return self._send_json({"ok": False,
+                                        "error": "names can't contain .variant-"}, 400)
             if os.path.exists(_vpath(name)):
                 return self._send_json({"ok": False,
                                         "error": "name taken"}, 409)
@@ -13058,6 +15850,10 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                     if not isinstance(starter_data, dict):
                         raise ValueError("invalid starter map")
+                    # v6.5: starter worlds start at MAP_MAX (500x500)
+                    # like blank worlds — the 40x30 starter stays
+                    # top-left anchored, the rest is default ground.
+                    _expand_map_data(starter_data, MAP_MAX, MAP_MAX)
                     meta = starter_rules.get("meta") if isinstance(starter_rules, dict) else {}
                     meta = dict(meta) if isinstance(meta, dict) else {}
                     meta.update({"kind": "overworld", "created": int(time.time()),
@@ -13148,6 +15944,10 @@ class Handler(BaseHTTPRequestHandler):
                 kind = body.get("kind")
                 kind = kind if isinstance(kind, str) else ""
                 meta["kind"] = kind if kind in MAP_KINDS else "overworld"
+            # v6.5: growing-map opt-out — false pins a map at its current
+            # size even when its kind would grow; absent/true = kind decides
+            if "grow" in body and isinstance(body.get("grow"), bool):
+                meta["grow"] = body["grow"]
             saved["meta"] = meta
             try:
                 json.dump(saved, open(rp, "w"))
@@ -13157,6 +15957,193 @@ class Handler(BaseHTTPRequestHandler):
             if ok and name == _current_map:
                 map_meta.update(meta)
             return self._send_json({"ok": ok})
+
+        if path == "/api/variants/save":
+            # v6.4.18 (#15): snapshot the map AS SAVED under a name.
+            # The source reads the caller's current vault (a Commons
+            # map snapshots read-only); the variant lands in the
+            # caller's private vault — shared ground is never written.
+            me = self._session_user() if PUBLIC_MODE else None
+            if PUBLIC_MODE and not me:
+                return self._send_json({"ok": False, "error": "login required"}, 401)
+            file = _safe_name(body.get("file"))
+            if not file or not file.endswith(".json") or _is_variant_file(file):
+                return self._send_json({"ok": False, "error": "file required — pick a .json map"}, 400)
+            if not os.path.isfile(_vpath(file)):
+                return self._send_json({"ok": False, "error": "map not found in your current world"}, 404)
+            display = re.sub(r"[\x00-\x1f\x7f]+", " ",
+                             str(body.get("name") or "")).strip()
+            if not display:
+                return self._send_json({"ok": False, "error": "name the variant first"}, 400)
+            if len(display) > _VARIANT_NAME_MAX:
+                return self._send_json({"ok": False, "error": f"variant names run to {_VARIANT_NAME_MAX} characters"}, 400)
+            slug = _variant_slug(display)
+            if not slug:
+                return self._send_json({"ok": False, "error": "that name has nothing usable in it — try letters or numbers"}, 400)
+            if file == _current_map and _save_state.get("dirty"):
+                return self._send_json({"ok": False, "dirty": True,
+                                        "error": "save the map first — a variant snapshots the saved map"}, 409)
+            srcs = _variant_snapshot_srcs(file)
+            main_src = next((p for p, ext in srcs if ext == ""), None)
+            if not main_src or not _variant_valid_map(main_src):
+                return self._send_json({"ok": False, "error": "the saved map file is damaged — variant not saved"}, 400)
+            vdir = _variant_dir(me)
+            base = _variant_base(file)
+            existing = _variant_files(vdir, base)
+            if slug in existing:
+                return self._send_json({"ok": False, "error": "a variant with that name already exists"}, 409)
+            if len(existing) >= _VARIANT_MAX:
+                return self._send_json({"ok": False, "error": f"this map already has {_VARIANT_MAX} variants — delete one first"}, 400)
+            ok, err = _variant_write(vdir, base, slug, display, srcs)
+            if not ok:
+                return self._send_json({"ok": False, "error": err}, 500)
+            _log_event(f"variant '{display}' saved for {file}")
+            return self._send_json({"ok": True, "file": file, "name": display,
+                                    "slug": slug})
+
+        if path == "/api/variants/load":
+            # v6.4.18 (#15): make a variant the map. The pre-load
+            # arrangement is kept as an auto variant first, so loading
+            # is always recoverable; unsaved paint is captured into
+            # that snapshot via the autosave before anything replaces.
+            me = self._session_user() if PUBLIC_MODE else None
+            if PUBLIC_MODE and not me:
+                return self._send_json({"ok": False, "error": "login required"}, 401)
+            if PUBLIC_MODE and _vault_id_for(me) == _COMMONS_VAULT:
+                return self._send_json({"ok": False, "error": "variants load into your private world — switch worlds first"}, 400)
+            file = _safe_name(body.get("file"))
+            if not file or not file.endswith(".json") or _is_variant_file(file):
+                return self._send_json({"ok": False, "error": "file required — pick a .json map"}, 400)
+            slug = _variant_slug(str(body.get("name") or ""))
+            if not slug:
+                return self._send_json({"ok": False, "error": "variant not found"}, 404)
+            vdir = _variant_dir(me)
+            base = _variant_base(file)
+            vpath = os.path.join(vdir, f"{base}.variant-{slug}.json")
+            if not os.path.isfile(vpath):
+                return self._send_json({"ok": False, "error": "variant not found"}, 404)
+            if not _variant_valid_map(vpath) or not _variant_sidecars_parse(vdir, base, slug):
+                return self._send_json({"ok": False, "error": "that variant file is damaged — your map is untouched"}, 400)
+            force = body.get("force") is True
+            if file == _current_map and _save_state.get("dirty"):
+                if not force:
+                    return self._send_json({"ok": False, "dirty": True,
+                                            "error": "unsaved changes — loading keeps them in a snapshot, but say yes first"}, 409)
+                if not _save_now():  # autosave captures the paint first
+                    return self._send_json({"ok": False, "error": "couldn't snapshot unsaved work — load refused"}, 500)
+            display = _variant_meta(vdir, base, slug)["name"]
+            kept = None
+            kept_slug = None
+            if os.path.isfile(_vpath(file)):
+                auto_display = f"before loading {display}"[:_VARIANT_NAME_MAX]
+                auto_slug = _variant_slug(auto_display)
+                existing = _variant_files(vdir, base)
+                if len(existing) >= _VARIANT_MAX:
+                    return self._send_json({"ok": False, "error": f"this map already has {_VARIANT_MAX} variants — delete one so the current arrangement can be kept"}, 400)
+                # Unique slug per load: loading the same variant twice
+                # must not overwrite the first recovery copy. The
+                # display name numbers along so the list stays clear.
+                n = 2
+                base_slug = auto_slug
+                while auto_slug in existing:
+                    auto_slug = f"{base_slug}-{n}"
+                    suffix = f" ({n})"
+                    auto_display = (f"before loading {display}"
+                                    [:_VARIANT_NAME_MAX - len(suffix)] + suffix)
+                    n += 1
+                ok, err = _variant_write(vdir, base, auto_slug, auto_display,
+                                         _variant_snapshot_srcs(file))
+                if not ok:
+                    return self._send_json({"ok": False, "error": err}, 500)
+                kept = auto_display
+                kept_slug = auto_slug
+            # Replace: stage every variant file, then rename over the
+            # map; sidecars the variant lacks are removed so no stale
+            # arrangement leaks in; the stale autosave goes too (it
+            # would otherwise outrank the loaded variant).
+            stem = f"{base}.variant-{slug}"
+            staged = []
+            try:
+                todo = [(vpath, "")]
+                for ext in _SIDECAR_SUFFIXES:
+                    sp = os.path.join(vdir, stem + ext)
+                    if os.path.isfile(sp):
+                        todo.append((sp, ext))
+                for sp, ext in todo:
+                    tmp = _vpath(base + ext + ".vtmp")
+                    shutil.copy2(sp, tmp)
+                    staged.append((tmp, _vpath(base + (ext or ".json"))))
+                for tmp, dst in staged:
+                    os.replace(tmp, dst)
+                have = {ext for _sp, ext in todo}
+                for ext in _SIDECAR_SUFFIXES:
+                    if ext not in have and os.path.isfile(_vpath(base + ext)):
+                        os.remove(_vpath(base + ext))
+                auto_base = _variant_base(_autosave_name(file))
+                for ext in ("",) + _SIDECAR_SUFFIXES:
+                    ap = _vpath(auto_base + (ext or ".json"))
+                    if os.path.isfile(ap):
+                        os.remove(ap)
+            except OSError as e:
+                for tmp, _dst in staged:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                return self._send_json({"ok": False, "error": f"couldn't load the variant: {e}"}, 500)
+            ok, meta = _switch_map(file, _vpath(file), force=True)
+            if not ok:
+                # Put the kept arrangement back and reload it — the
+                # player keeps a working map either way.
+                if kept and kept_slug:
+                    try:
+                        for ext in (".json",) + _SIDECAR_SUFFIXES:
+                            tp = _vpath(base + ext)
+                            if os.path.isfile(tp):
+                                os.remove(tp)
+                        for ext in (".json",) + _SIDECAR_SUFFIXES:
+                            sp = os.path.join(vdir, f"{base}.variant-{kept_slug}{ext}")
+                            if os.path.isfile(sp):
+                                shutil.copy2(sp, _vpath(base + ext))
+                    except OSError:
+                        pass
+                    _switch_map(file, _vpath(file), force=True)
+                return self._send_json({"ok": False, "error": "that variant couldn't load — your map is untouched"}, 500)
+            _log_event(f"variant '{display}' loaded into {file}")
+            return self._send_json({"ok": True, "file": file, "name": display,
+                                    "kept": kept, "width": world.width,
+                                    "height": world.height,
+                                    "kind": _map_kind(file)})
+
+        if path == "/api/variants/delete":
+            # v6.4.18 (#15): trash-style, like map delete — recoverable.
+            me = self._session_user() if PUBLIC_MODE else None
+            if PUBLIC_MODE and not me:
+                return self._send_json({"ok": False, "error": "login required"}, 401)
+            file = _safe_name(body.get("file"))
+            if not file or not file.endswith(".json") or _is_variant_file(file):
+                return self._send_json({"ok": False, "error": "file required — pick a .json map"}, 400)
+            slug = _variant_slug(str(body.get("name") or ""))
+            vdir = _variant_dir(me)
+            base = _variant_base(file)
+            if not slug or slug not in _variant_files(vdir, base):
+                return self._send_json({"ok": False, "error": "variant not found"}, 404)
+            os.makedirs(_trash_dir(), exist_ok=True)
+            moved = 0
+            stem = f"{base}.variant-{slug}"
+            for ext in (".json",) + _SIDECAR_SUFFIXES:
+                p = os.path.join(vdir, stem + ext)
+                if not os.path.isfile(p):
+                    continue
+                dest = os.path.join(_trash_dir(), stem + ext)
+                n = 1
+                while os.path.exists(dest):
+                    dest = os.path.join(_trash_dir(), f"{stem}.{n}{ext}")
+                    n += 1
+                os.rename(p, dest)
+                moved += 1
+            _log_event(f"variant trashed for {file} ({slug})")
+            return self._send_json({"ok": moved > 0})
 
         if path == "/api/slots/save":
             # v5.6: snapshot a play session — hero pos, traits, world
@@ -13299,11 +16286,24 @@ class Handler(BaseHTTPRequestHandler):
             # v5.29: stepping onto a portal cell warps to its pocket map.
             # v5.42: via helper — a broken link comes back as a toast notice.
             warp, notice = _portal_warp_check()
+            # v6.5: proactive growth, same as the single step — a tap-to-walk
+            # that ends near an unlinked east/south edge grows the world
+            # before the hero's next move. Never after a portal warp.
+            grew = None
+            if warp is None and cells and _growable():
+                # v6.5: a linked edge crosses — it never grows.
+                if (play["tx"] >= world.width - 1 - GROW_TRIGGER_TILES
+                        and not (_neighbors or {}).get("E")):
+                    grew = _grow_map("E")
+                elif (play["ty"] >= world.height - 1 - GROW_TRIGGER_TILES
+                        and not (_neighbors or {}).get("S")):
+                    grew = _grow_map("S")
             return self._send_json({"ok": True, "path": [list(c) for c in cells],
                                     "swim": swim[:kept], "deep": deep[:kept],
                                     "events": events, "nature": _nature_state(),
                                     "x": play["tx"], "y": play["ty"],
-                                    "warp": warp, "notice": notice})
+                                    "warp": warp, "notice": notice,
+                                    "grew": grew})
 
         if path == "/api/play/step":
             # v3.7: single-step hero movement for the D-pad / controller.
@@ -13319,7 +16319,7 @@ class Handler(BaseHTTPRequestHandler):
             # v5.42: walking off a linked edge crosses into the neighbor
             # map — the hero arrives on the opposite edge at the same
             # along-edge position. A broken link toasts instead of moving.
-            edge_warp, notice = None, None
+            edge_warp, notice, grew = None, None, None
             if not in_bounds:
                 edge = ("W" if nx < 0 else "E" if nx >= world.width
                         else "N" if ny < 0 else "S")
@@ -13330,6 +16330,19 @@ class Handler(BaseHTTPRequestHandler):
                     can = True
                 elif payload and payload.get("error"):
                     notice = payload["error"]
+                elif edge in ("E", "S") and _growable():
+                    # v6.5: no neighbor link — the world grows under the
+                    # hero's feet instead of blocking the step.
+                    grew = _grow_map(edge)
+                    if grew:
+                        in_bounds = (0 <= nx < world.width
+                                     and 0 <= ny < world.height)
+                        can = in_bounds and (rules["ghost"]
+                                             or _walkable(nx, ny))
+                    elif (edge == "E" and world.width >= GROW_MAX) or \
+                            (edge == "S" and world.height >= GROW_MAX):
+                        notice = ("the world ends here — it has grown "
+                                  "as far as it can")
             if can:
                 play["tx"], play["ty"] = nx, ny
             # v3.9: game rules fire when the hero actually arrives
@@ -13345,12 +16358,27 @@ class Handler(BaseHTTPRequestHandler):
                 warp, pnotice = _portal_warp_check()
                 if pnotice:
                     notice = pnotice
+                # v6.5: proactive growth — near an unlinked east/south edge,
+                # grow before the hero hits the wall (Godot's trigger), so
+                # the new ground is already there to walk onto. Never after
+                # a portal warp (the hero is on another map by then).
+                if warp is None and grew is None and _growable():
+                    # v6.5: a linked edge crosses — it never grows. (The
+                    # step-off backstop already tries the link first; the
+                    # proactive trigger needs the same guard.)
+                    if (play["tx"] >= world.width - 1 - GROW_TRIGGER_TILES
+                            and not (_neighbors or {}).get("E")):
+                        grew = _grow_map("E")
+                    elif (play["ty"] >= world.height - 1 - GROW_TRIGGER_TILES
+                            and not (_neighbors or {}).get("S")):
+                        grew = _grow_map("S")
             return self._send_json({"ok": True, "x": play["tx"], "y": play["ty"],
                                     "swim": _swim_at(play["tx"], play["ty"]),
                                     "deep": _deep_at(play["tx"], play["ty"]),
                                     "events": events, "nature": _nature_state(),
                                     "blocked": not can, "warp": warp,
                                     "edge_warp": edge_warp,
+                                    "grew": grew,
                                     "notice": notice})
 
         if path == "/api/rules":
@@ -13781,7 +16809,7 @@ if __name__ == "__main__":
     else:
         print(f"  Open this on the phone:  http://{HOST}:{PORT}")
         print("  Share on Wi-Fi with:  python3 crumbs_hud.py --public")
-    print("  Autosave: every 30s to hud_map.json when dirty")
+    print("  Autosave: every 30s to the open map's own autosave file when dirty")
     print("=" * 52)
     try:
         # v1.6: on a real computer this opens the page by itself.
@@ -13796,5 +16824,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         if _save_state["dirty"]:
             _save_now()
-            print(f"\n[hud] saved {DEFAULT_SAVE} on exit")
+            print(f"\n[hud] saved {_autosave_name(_current_map)} on exit")
         print("[hud] stopped")

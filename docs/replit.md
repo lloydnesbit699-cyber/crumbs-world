@@ -53,4 +53,4 @@ your phone is just a browser.
 - `editor.html`: browser interface
 - `shared_library.json` + `shared_library/`: the default tile library
   (curated starter pack; the full Utumno sheet stays dormant)
-- Map edits autosave to `hud_map.json` when the editor is dirty.
+- Map edits autosave every 30s to the open map's own autosave file (`autosave_<map>.json`) when the editor is dirty.

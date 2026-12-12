@@ -38,6 +38,8 @@ entitlements.json
 # v5.27: accounts + vaults — never in the repo
 users.json
 users.json.*.bak
+friends.json
+friends.json.tmp
 vaults/
 bug-reports/
 # v5.28: local-mode Melody state (melody/ dir) — per-device, never in the repo
@@ -77,3 +79,6 @@ cleanup-root.py
 finish-rename.py
 kill-crumbs.ps1
 # END CRUMBS MAINTENANCE SAFETY RULES
+
+# Crumbs Vault provenance signing key - private, never in the repo
+/provenance/crumbs-vault-signing-key.pem

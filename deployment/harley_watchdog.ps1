@@ -39,7 +39,7 @@ while ($true) {
     # --funnel enables account authentication but binds only to 127.0.0.1;
     # Tailscale Funnel already forwards to this exact local endpoint.
     # Single-instance guard: never launch a second HUD over a live one.
-    $owner = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+    $owner = Get-NetTCPConnection -LocalPort $port -LocalAddress '127.0.0.1' -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($owner) {
         Write-Output ("Port $port already owned by pid $($owner.OwningProcess); waiting.")
         Start-Sleep -Seconds 15

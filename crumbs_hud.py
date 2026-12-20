@@ -11738,10 +11738,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/slots":
             # v5.6: play-session save slots for the current map
             self._send_json({"slots": _load_slots(), "map": _current_map})
-        elif path in ("/icon-512.png", "/favicon.ico", "/splash-logo-cw.jpg"):
+        elif path in ("/icon-512.png", "/favicon.ico", "/favicon.png", "/apple-touch-icon.png", "/splash-logo-cw.jpg"):
             # v5.6: app icon / favicon (splash + home-screen icon)
             # v5.61: the Crumbs World shield for the login card
-            fname = "splash-logo-cw.jpg" if path == "/splash-logo-cw.jpg" else "icon-512.png"
+            fname = {"/splash-logo-cw.jpg":"splash-logo-cw.jpg","/apple-touch-icon.png":"apple-touch-icon.png","/favicon.png":"favicon.png"}.get(path, "icon-512.png")
             ctype = "image/jpeg" if fname.endswith(".jpg") else "image/png"
             try:
                 with open(os.path.join(SCRIPT_DIR, fname), "rb") as f:
